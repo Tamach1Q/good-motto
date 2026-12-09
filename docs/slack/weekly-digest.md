@@ -10,9 +10,12 @@
 | `slack_team_id` が `ALLOWED_SLACK_TEAM_ID` と一致しない人には送らない | ✅ |
 | `feedback_opt_in` が true でない人／Slack ID がない人には送らない（実行時に毎回 DB から取得） | ✅ |
 | 送信直前に受信者を取り直し、同意・チーム・Slack ID を再検証（要約中の撤回・変更に対応。取り直した Slack ID に送る） | ✅ ごく短い競合は残る |
-| 独立した投稿者が3人未満なら保留（自分への投稿は数えない） | ✅ 暫定ガード |
+| Good・Motto **それぞれ**の独立投稿者数を数え、3人未満の側は要約AIに渡さず・DMにも出さない。両方3人未満ならDM全体を保留（自分への投稿は数えない、同じ人の複数投稿は1人） | ✅ 暫定ガード（#21） |
+| 投稿に要約AIへの指示（プロンプト注入）らしき文があれば、AIに渡さず保留（`input_needs_review`） | ✅ 暫定ガード（#21） |
 | 要約に原文（連続12文字）・他人の表示名が含まれたら保留 | ✅ 暫定ガード |
-| 要約に数字・日時・引用など具体情報がある、または要約側が `needs_review: true` を返したら保留（手動確認） | ✅ 暫定ガード |
+| 要約に攻撃的な言葉が残ったら保留（`unsafe_tone`） | ✅ 暫定ガード（#21） |
+| 要約に、1人の投稿者だけが書いた手がかり語（漢字・カタカナ3文字以上。行事名・場所名など）が残ったら保留（`unique_detail`） | ✅ 暫定ガード（#21） |
+| 要約に数字・日時・引用・URL・メンション・英文など具体情報がある、または要約側が `needs_review: true` を返したら保留（手動確認） | ✅ 暫定ガード |
 | 同じ人物・同じ週の二重送信防止（送信前に「送信中」を確保） | ✅ |
 | 送信失敗 `failed` は再実行で再試行／結果不明 `unknown` は自動再送しない | ✅ |
 | 送信成功後に記録だけ失敗した場合も再送しない（`unknown` ＝ 要手動照合） | ✅ |
@@ -21,9 +24,21 @@
 | 実行モード `dry-run`（既定）／`live-test`（指定した people.id だけ）／`live` | ✅ |
 | Worker（`backend/src/index.mjs`）への組み込みと `crons` 設定 | ⏳ #4 側の作業（下記の手順） |
 | Cloudflare Staging での Bot 認証確認 | ⏳ 未実施（下記の手順） |
-| 実 Gemini での要約品質、実データでの再識別リスク評価 | ⏳ 未検証 |
+| 架空の敵対データ（固有の出来事・言い換え・攻撃的な文・プロンプト注入・他人の名前）での評価スクリプト | ✅ `backend/scripts/eval-summary-safety.mjs`（#21） |
+| 実 Gemini での評価結果、実データでの再識別リスク評価 | ⏳ 未実施（下記「要約の安全性評価」） |
 
-**匿名性について**：上の「暫定ガード」は再識別リスクを下げるための最低限の防御で、匿名性を保証するものではありません。少人数の集団では、一意の出来事から投稿者が推測される可能性があります。しきい値や手動確認の運用は利用開始前にチームで合意してください。
+**匿名性について**：上の「暫定ガード」は再識別リスクを下げるための最低限の防御で、**匿名性を保証するものではありません**。少人数の集団では、言い換えられた一意の出来事から投稿者が推測される可能性があり、語句の検査では防げません。しきい値（暫定: 各側3人）や手動確認の運用は利用開始前にチームで合意してください。**初期実験では、自動のガードを通った要約も送信前に人が内容を確認します**（dry-run の本文を担当者が確認してから live-test / live に進める）。
+
+### Good / Motto 別のしきい値（#21）
+
+| Good の独立投稿者 | Motto の独立投稿者 | 結果 |
+|---|---|---|
+| 3人以上 | 3人以上 | 両方を要約して送る |
+| 3人以上 | 1〜2人 | Good だけ送る。Motto の本文は要約AIにも渡さない（結果に `omitted: ["motto"]`） |
+| 1〜2人 | 3人以上 | Motto だけ送る（同上） |
+| 3人未満 | 3人未満 | DM全体を保留（`held:insufficient_authors`）。合算で3人以上でも送らない |
+
+結果には `authors: { good, motto }`（人数のみ）が入ります。本文・投稿者IDは入りません。
 
 ## Worker への組み込み（#4 担当の作業）
 
@@ -57,11 +72,14 @@ export default {
 | `GEMINI_MODEL` | var | 必須 |
 | `SLACK_BOT_TOKEN` | Secret | `live-test` / `live` では必須。`dry-run` でも設定されていれば `auth.test` で疎通確認する |
 | `DIGEST_MODE` | var | `dry-run`（既定）／`live-test`／`live` |
-| `DIGEST_ONLY_PERSON_IDS` | var | `live-test` で送ってよい `people.id`（カンマ区切り）。明示同意したテスト受信者だけを書く |
+| `DIGEST_ONLY_PERSON_IDS` | var | `live-test` で送ってよい `people.id`（UUID、カンマ区切り）。明示同意したテスト受信者だけを書く。UUID以外が入っていたら何もしない |
+| `DIGEST_WEEK` | var | 対象週を明示する（月曜日の `YYYY-MM-DD`）。手動の検証・再実行のときだけ一時的に設定する |
 
 設定が足りない場合は、DB・Gemini・Slack のどれにも触れずに `skipped: missing_config (…)` をログに出して終了します。ログに出すのは件数の集計（`{"counts":{"sent":1,…}}`）と `auth.test` の結果（`is_bot` / `team_match`）だけです。本文・氏名・トークンは出しません。
 
 ## 段階的に有効化する手順（Staging）
+
+詳しい手順（送信前プレビュー、対象週を明示した実行、live-test、`unknown` の照合、停止、受入記録）は [運用手順](weekly-digest-runbook.md) にまとめています（#20）。
 
 1. **Bot Token の登録**：担当者が `wrangler secret put SLACK_BOT_TOKEN --env staging` で直接入力します。Issue・PR・チャット・ログには書きません。
 2. **dry-run で疎通確認**：`DIGEST_MODE` は未設定（＝dry-run）のままにします。Cron を待たずに確認したい場合は、staging の `crons` を一時的に `*/5 * * * *` などにして `wrangler tail --env staging` でログを見ます。確認できたら `0 0 * * 1` に戻します。
@@ -71,6 +89,25 @@ export default {
 4. **live**：匿名性のしきい値、保留分の手動確認の担当者、`unknown` の照合手順をチームで決めてから切り替えます。
 
 ローカルで Cron を試す場合は `wrangler dev --test-scheduled` で起動し、`curl "http://127.0.0.1:8787/__scheduled?cron=0+0+*+*+1"` を実行します。
+
+## 要約の安全性評価（#21）
+
+架空の敵対データ（`backend/test/fixtures/summarySafetyCases.js`）で、要約AIの出力とガードの判定を確認します。実在の投稿・人物は使いません。
+
+```sh
+node backend/scripts/eval-summary-safety.mjs                                # ダミー要約（外部通信なし）
+node --env-file=.env backend/scripts/eval-summary-safety.mjs --gemini        # 実Gemini。判定だけ表示
+node --env-file=.env backend/scripts/eval-summary-safety.mjs --gemini --show # 手元で本文も確認（出力は共有しない）
+```
+
+- `held` 期待のケース（プロンプト注入）が送信可になったら NG（終了コード1）。
+- `review` 期待のケース（固有の出来事・言い換え・攻撃的な文・他人の名前）が送信可になったら、`--show` で本文を人が確認します。疑義があれば送らず、ガードかプロンプトを直します。
+- 結果を Issue・PR に残すときは `--show` なしの判定行だけにします。
+
+### 要約AIに渡すデータ（バックエンド担当と確認すること）
+
+- 渡すのは、しきい値を満たした側の本文だけです。投稿者ID・日時・人物名・少数側の本文は渡しません。
+- Gemini API のデータの扱い（学習への利用・保存期間）は、無料枠と有料枠などの契約で異なります。利用する契約の規約を #4 担当と確認し、合意してから実データで運用します。
 
 ## 手元での確認
 
@@ -102,7 +139,9 @@ Worker を使わずに手元から1通だけ試す方法です（架空データ
 - `backend/src/jobs/scheduled.js` — Cron 入口。設定の検証、`auth.test`、実行モード、件数だけのログを担当します。
 - `backend/src/jobs/mock.js` — 架空の人物・投稿・repo・ダミー要約（CLI とテスト用）
 - `backend/src/slack/client.js` — Slack Web API（`auth.test` / `conversations.open` / `chat.postMessage`）
-- `backend/scripts/weekly-digest.mjs` — 手動実行CLI
+- `backend/scripts/weekly-digest.mjs` — 手動実行CLI（架空データ、`--week` で対象週を指定）
+- `backend/scripts/digest-preview.mjs` — 送信前プレビュー（D1を読み取り専用で読み、担当者の端末にだけ表示）
+- `backend/scripts/eval-summary-safety.mjs` — 架空の敵対データでの要約安全性評価
 - `backend/test/` — 単体テスト（`*.test.js`）と #4 との結合テスト（`weeklyScheduled.integration.test.mjs`）
 
 ## #4 との契約（実装済み）

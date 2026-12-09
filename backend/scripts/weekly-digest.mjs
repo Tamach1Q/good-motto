@@ -2,14 +2,14 @@
 //   node backend/scripts/weekly-digest.mjs                 … 送信せず本文を確認（dry-run、既定）
 //   node --env-file=.env backend/scripts/weekly-digest.mjs --send --only=<person_id>
 //                                                          … テスト受信者へだけ実際にDM送信
-// オプション: --now=2026-11-02T00:00:00Z（実行時刻を指定）
+// オプション: --now=2026-11-02T00:00:00Z（実行時刻を指定） / --week=2026-10-26（対象週を明示。月曜日）
 //
 // 実送信の宛先は Git 管理外の backend/.data/test-recipients.json に書く（実在のIDをリポジトリに置かないため）:
 //   [{ "person_id": "<モックの人物ID>", "slack_team_id": "T...", "slack_user_id": "U..." }]
 // ここに書くのは、本人からテストDMの受信OKをもらった人だけ。書かれた人はモック上で受信同意済みとして扱う。
 // 実送信の本文には必ず【テスト送信】の表記が入る。
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { runWeeklyDigest, targetWeek } from '../src/jobs/weeklyDigest.js';
+import { runWeeklyDigest, targetWeek, weekFromKey } from '../src/jobs/weeklyDigest.js';
 import { createMemoryRepo, mockPeople, mockPosts, mockSummarize, MOCK_TEAM_ID } from '../src/jobs/mock.js';
 import { sendDm } from '../src/slack/client.js';
 
@@ -21,6 +21,9 @@ const send = args.send === true;
 const only = typeof args.only === 'string' ? args.only.split(',') : undefined;
 const now = args.now ? new Date(args.now) : new Date();
 if (Number.isNaN(now.getTime())) { console.error('--now が不正です'); process.exit(1); }
+const weekKey = typeof args.week === 'string' ? args.week : undefined;
+if (weekKey !== undefined && !weekFromKey(weekKey)) { console.error('--week は月曜日の YYYY-MM-DD で指定してください'); process.exit(1); }
+const week = weekKey ? weekFromKey(weekKey) : targetWeek(now);
 
 const dataDir = new URL('../.data/', import.meta.url);
 let people = mockPeople;
@@ -53,9 +56,9 @@ const markAsTest = payload => ({
   blocks: [{ type: 'context', elements: [{ type: 'plain_text', text: TEST_NOTE }] }, ...payload.blocks],
 });
 
-const repo = createMemoryRepo({ people, posts: mockPosts(targetWeek(now)), deliveries });
+const repo = createMemoryRepo({ people, posts: mockPosts(week), deliveries });
 const report = await runWeeklyDigest({
-  repo, summarize: mockSummarize, now, only, dryRun: !send, allowedTeamId,
+  repo, summarize: mockSummarize, now, only, weekKey, dryRun: !send, allowedTeamId,
   deliver: (slackUserId, payload) => sendDm(slackUserId, markAsTest(payload), process.env.SLACK_BOT_TOKEN),
   log: { info: () => {}, error: console.error },
 });
@@ -67,7 +70,7 @@ if (send) {
 const nameOf = id => mockPeople.find(p => p.id === id)?.display_name ?? '?';
 console.log(`対象週: ${report.week}〜（${report.dry_run ? 'dry-run：送信しません' : '実送信'}）`);
 for (const r of report.results) {
-  console.log(`\n■ ${nameOf(r.person_id)} (${r.person_id}): ${r.status}${r.reason ? ` (${r.reason})` : ''}${r.authors != null ? ` 投稿者${r.authors}人` : ''}`);
+  console.log(`\n■ ${nameOf(r.person_id)} (${r.person_id}): ${r.status}${r.reason ? ` (${r.reason})` : ''}${r.authors ? ` 投稿者 Good${r.authors.good}人/Motto${r.authors.motto}人` : ''}${r.omitted ? ` 非表示: ${r.omitted.join(',')}` : ''}`);
   if (r.preview) console.log(r.preview.replace(/^/gm, '   '));
 }
 if (report.results.some(r => r.status === 'failed' || r.status === 'unknown')) process.exitCode = 1;

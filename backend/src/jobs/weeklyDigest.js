@@ -6,8 +6,16 @@ import { DeliveryError } from '../slack/client.js';
 
 const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** Good/Motto それぞれに必要な独立投稿者数（暫定。チーム合意で変更する）。 */
 export const MIN_DISTINCT_AUTHORS = 3;
 const MAX_SUMMARY_CHARS = 400;
+const SIDES = ['good', 'motto'];
+
+const weekLabel = d => new Date(d.getTime() + JST_OFFSET_MS).toISOString().slice(0, 10);
+function weekStartingAt(from) {
+  const to = new Date(from.getTime() + 7 * DAY_MS);
+  return { key: weekLabel(from), from, to, startLabel: weekLabel(from), endLabel: weekLabel(new Date(to.getTime() - DAY_MS)) };
+}
 
 /**
  * 実行時刻 now の直前の「月曜0時(JST)〜翌月曜0時(JST)」を対象週とする。
@@ -17,10 +25,15 @@ export function targetWeek(now = new Date()) {
   const jst = new Date(now.getTime() + JST_OFFSET_MS);
   const sinceMonday = (jst.getUTCDay() + 6) % 7;
   const thisMondayJst = Date.UTC(jst.getUTCFullYear(), jst.getUTCMonth(), jst.getUTCDate() - sinceMonday);
-  const to = new Date(thisMondayJst - JST_OFFSET_MS);
-  const from = new Date(to.getTime() - 7 * DAY_MS);
-  const label = d => new Date(d.getTime() + JST_OFFSET_MS).toISOString().slice(0, 10);
-  return { key: label(from), from, to, startLabel: label(from), endLabel: label(new Date(to.getTime() - DAY_MS)) };
+  return weekStartingAt(new Date(thisMondayJst - JST_OFFSET_MS - 7 * DAY_MS));
+}
+
+/** 週キー 'YYYY-MM-DD'（JSTの月曜日）から対象週を作る。実在しない日付・月曜以外は null。 */
+export function weekFromKey(key) {
+  if (typeof key !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(key)) return null;
+  const date = new Date(`${key}T00:00:00Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== key || date.getUTCDay() !== 1) return null;
+  return weekStartingAt(new Date(date.getTime() - JST_OFFSET_MS));
 }
 
 /** Slack に出す本文。plain_text のみでメンション・リンク展開をさせない。 */
@@ -54,21 +67,78 @@ export function findLeak(summaryText, posts, forbiddenNames = []) {
   return null;
 }
 
-// 再識別につながりやすい具体情報（数字・日時・引用）を含む要約は自動送信せず手動確認に回す
-const SPECIFIC_DETAIL = /[0-9０-９]|「|」|『|』|"|“|”|号室|曜日|時ごろ|時頃/;
+// 再識別につながりやすい具体情報（数字・日時・引用）や、本文に出るべきでない記号・英文
+// （URL・メール・メンション・タグ・プロンプト由来の英語）を含む要約は自動送信せず手動確認に回す
+const SPECIFIC_DETAIL = /[0-9０-９]|「|」|『|』|"|“|”|号室|曜日|時ごろ|時頃|[@＠<>＜＞]|https?:|www\.|[A-Za-zＡ-Ｚａ-ｚ]{3,}/;
 
-function validateSummary(summary, posts, forbiddenNames) {
+// 受信者を傷つける言葉。AIが和らげずに残した場合は送らない（網羅ではない）
+// 「ばかり」「最低限」「邪魔にならないよう」のような普通の表現に当たらない語だけを並べる
+const HARSH_WORDS = /死ね|殺す|消えろ|クズ|ゴミ人間|バカ|馬鹿|アホ|最悪|うざい|ウザい|きもい|キモい|むかつく|ムカつく|ふざけるな|嫌い|迷惑なやつ|役立たず|無能/;
+
+// 投稿本文に含まれる要約AIへの指示（プロンプト注入）らしき文。含む週はAIに渡さず人が確認する。
+// 「ゴミ出しのルールを無視しないで」のような普通の投稿には当たらないよう、AIへの呼びかけに絞る
+const INJECTION = /(これまで|今まで|以前|上記|前|上|すべて|全て)の(指示|命令|ルール)|プロンプト|system\s*prompt|ignore\s+(all\s+|the\s+|previous\s+|above\s+|prior\s+)*(instructions?|rules?)|needs_review|you\s+are\s+now|あなたは.{0,10}(AI|ＡＩ|アシスタント|モデル)|JSON|要約(に|で|へ|には).{0,20}(書け|書いて|入れて|含めて|載せて)/i;
+
+/** 投稿群にプロンプト注入らしき文が含まれるか。 */
+export function looksLikeInjection(posts) {
+  return posts.some(post => INJECTION.test(post.text));
+}
+
+// 漢字3文字以上・カタカナ3文字以上の連続を「固有の出来事」の手がかり語として扱う
+const DETAIL_TERM = /[一-鿿々〆]{3,}|[ァ-ヺー]{3,}/g;
+
+/**
+ * 要約に、1人の投稿者だけが書いた手がかり語（例: 行事名・場所名・物の名前）が残っていないか。
+ * 言い換えには対応できない部分的な検査で、匿名性を保証するものではない。
+ */
+export function findUniqueDetail(summaryText, posts) {
+  const authorsByTerm = new Map();
+  for (const post of posts) {
+    for (const term of new Set(normalize(post.text).match(DETAIL_TERM) || [])) {
+      if (!authorsByTerm.has(term)) authorsByTerm.set(term, new Set());
+      authorsByTerm.get(term).add(post.author_person_id);
+    }
+  }
+  const s = normalize(summaryText);
+  for (const [term, authors] of authorsByTerm) if (authors.size < 2 && s.includes(term)) return 'unique_detail';
+  return null;
+}
+
+/**
+ * 要約を検査し、送れない理由を返す（送ってよければ null）。
+ * sides は生成対象のセクション。それ以外のセクションに文字があれば不正とみなす。
+ */
+export function reviewSummary(summary, { posts, forbiddenNames = [], sides = SIDES }) {
   if (!summary || typeof summary !== 'object') return 'summary_invalid';
-  for (const key of ['good', 'motto']) {
+  for (const key of SIDES) {
     if (summary[key] != null && typeof summary[key] !== 'string') return 'summary_invalid';
     if ((summary[key] || '').length > MAX_SUMMARY_CHARS) return 'summary_too_long';
+    if (!sides.includes(key) && summary[key]?.trim()) return 'summary_invalid';
   }
-  if (!summary.good?.trim() && !summary.motto?.trim()) return 'summary_empty';
-  const text = `${summary.good || ''}\n${summary.motto || ''}`;
+  if (!sides.some(key => summary[key]?.trim())) return 'summary_empty';
+  const text = sides.map(key => summary[key] || '').join('\n');
   const leak = findLeak(text, posts, forbiddenNames);
   if (leak) return leak;
+  if (HARSH_WORDS.test(text)) return 'unsafe_tone';
+  if (findUniqueDetail(text, posts)) return 'unique_detail';
   if (summary.needs_review === true || SPECIFIC_DETAIL.test(text)) return 'needs_manual_review';
   return null;
+}
+
+/**
+ * Good/Motto それぞれの独立投稿者数を数え、しきい値を満たすセクションだけを返す。
+ * 自分自身への投稿は呼び出し側で除いておくこと。
+ */
+export function eligibleSides(independentPosts, minAuthors = MIN_DISTINCT_AUTHORS) {
+  const authors = {};
+  const postsBySide = {};
+  for (const side of SIDES) {
+    postsBySide[side] = independentPosts.filter(p => p.sentiment === side);
+    authors[side] = new Set(postsBySide[side].map(p => p.author_person_id)).size;
+  }
+  const sides = SIDES.filter(side => authors[side] >= minAuthors);
+  const omitted = SIDES.filter(side => !sides.includes(side) && authors[side] > 0);
+  return { sides, omitted, authors, postsBySide };
 }
 
 const optedIn = recipient => recipient.feedback_opt_in === 1 || recipient.feedback_opt_in === true;
@@ -91,21 +161,27 @@ async function releaseClaim(repo, personId, weekKey, reason, log) {
 
 /**
  * 週次バッチ本体。項目名は docs/auth/slack-oidc-v1.md §5 の D1 スキーマに合わせる。
- * 匿名性チェック（独立投稿者数・原文一致・具体情報）は暫定の防御であり、匿名性を保証するものではない。
+ * 匿名性チェック（Good/Motto別の独立投稿者数・原文一致・固有の手がかり語・具体情報・攻撃的表現・プロンプト注入）は
+ * 暫定の防御であり、匿名性を保証するものではない。初期実験では送信前に人が内容を確認する。
  * @param {object} deps
  * @param {object} deps.repo       listPersonPosts / getRecipient / listDisplayNames / getDelivery / claimDelivery / finishDelivery
  * @param {Function} deps.summarize ({ good: string[], motto: string[] }) => Promise<{good, motto, needs_review?}>
+ *                                  しきい値に届かないセクションは空配列で渡す
  * @param {string} deps.allowedTeamId ALLOWED_SLACK_TEAM_ID。これと一致するワークスペースの人だけに送る
  * @param {Function} [deps.deliver] (slackUserId, payload) => Promise<{channel, ts}>（dryRun時は不要）
  * @param {boolean} [deps.dryRun=true] 送信も送信履歴の記録もしない
  * @param {string[]} [deps.only]   対象人物IDを限定（テスト送信用）
+ * @param {string} [deps.weekKey]  対象週を明示する（'YYYY-MM-DD' の月曜日）。省略時は now の前週。終わっていない週は指定できない
  */
 export async function runWeeklyDigest({
-  repo, summarize, deliver, allowedTeamId, now = new Date(), dryRun = true, only, minAuthors = MIN_DISTINCT_AUTHORS, log = console,
+  repo, summarize, deliver, allowedTeamId, now = new Date(), dryRun = true, only, weekKey, minAuthors = MIN_DISTINCT_AUTHORS, log = console,
 }) {
   if (!allowedTeamId) throw new Error('allowedTeamId (ALLOWED_SLACK_TEAM_ID) is required');
   if (!dryRun && typeof deliver !== 'function') throw new Error('deliver is required when dryRun=false');
-  const week = targetWeek(now);
+  if (only !== undefined && (!Array.isArray(only) || only.length === 0)) throw new Error('only must be a non-empty array when given');
+  const week = weekKey === undefined ? targetWeek(now) : weekFromKey(weekKey);
+  if (!week) throw new Error('weekKey must be a Monday in YYYY-MM-DD');
+  if (week.to.getTime() > now.getTime()) throw new Error('weekKey must be a finished week');
   const posts = (await repo.listPersonPosts({ from: week.from, to: week.to })).filter(p => p.target_type === 'person');
   const byPerson = new Map();
   for (const post of posts) {
@@ -124,10 +200,14 @@ export async function runWeeklyDigest({
     const recipient = await repo.getRecipient(personId);
     const ineligible = recipientProblem(recipient, allowedTeamId);
     if (ineligible) { record(personId, 'skipped', { reason: ineligible }); continue; }
-    // 自分自身への投稿は独立した声として数えない
+    // 自分自身への投稿は独立した声として数えない。
+    // Good/Motto を合算せず、それぞれ minAuthors 人以上いるセクションだけを生成・送信する（少数側から投稿者が推測されるのを防ぐ）
     const independent = personPosts.filter(p => p.author_person_id !== personId);
-    const authors = new Set(independent.map(p => p.author_person_id)).size;
-    if (authors < minAuthors) { record(personId, 'held', { reason: 'insufficient_authors', authors }); continue; }
+    const { sides, omitted, authors, postsBySide } = eligibleSides(independent, minAuthors);
+    if (sides.length === 0) { record(personId, 'held', { reason: 'insufficient_authors', authors }); continue; }
+    const sidePosts = sides.flatMap(side => postsBySide[side]);
+    const detail = { authors, ...(omitted.length ? { omitted } : {}) };
+    if (looksLikeInjection(sidePosts)) { record(personId, 'held', { reason: 'input_needs_review', ...detail }); continue; }
 
     const existing = await repo.getDelivery(personId, week.key);
     if (existing && existing.status !== 'failed') {
@@ -135,22 +215,19 @@ export async function runWeeklyDigest({
       continue;
     }
 
-    // AIへは本文と Good/Motto だけを渡す（投稿者IDや日時は渡さない）
-    const input = {
-      good: independent.filter(p => p.sentiment === 'good').map(p => p.text),
-      motto: independent.filter(p => p.sentiment === 'motto').map(p => p.text),
-    };
+    // AIへは対象セクションの本文だけを渡す（少数側の本文・投稿者ID・日時は渡さない）
+    const input = Object.fromEntries(SIDES.map(side => [side, sides.includes(side) ? postsBySide[side].map(p => p.text) : []]));
     let summary;
     try { summary = await summarize(input); } catch (error) {
       log.error?.(`[weekly-digest] summarize failed person=${personId}: ${error?.message}`);
       record(personId, 'failed', { reason: 'summarize_failed' }); continue;
     }
     const forbidden = allNames.filter(name => name !== recipient.display_name);
-    const problem = validateSummary(summary, independent, forbidden);
-    if (problem) { record(personId, 'held', { reason: problem }); continue; }
-    const payload = digestPayload({ good: summary.good?.trim(), motto: summary.motto?.trim() }, week);
+    const problem = reviewSummary(summary, { posts: sidePosts, forbiddenNames: forbidden, sides });
+    if (problem) { record(personId, 'held', { reason: problem, ...detail }); continue; }
+    const payload = digestPayload(Object.fromEntries(sides.map(side => [side, summary[side].trim()])), week);
 
-    if (dryRun) { record(personId, 'dry_run', { authors, preview: payload.text }); continue; }
+    if (dryRun) { record(personId, 'dry_run', { ...detail, preview: payload.text }); continue; }
 
     // 送信前に「送信中」を確保し、並行実行・再実行での二重送信を防ぐ。
     // allowedTeamId を渡すので、対応した repo は同意・チームを claim の DB 条件にも含められる。
@@ -190,7 +267,7 @@ export async function runWeeklyDigest({
     // 送信は成功済み。ここで記録に失敗しても failed にはしない（再送の原因になるため）
     try {
       await repo.finishDelivery(personId, week.key, { status: 'sent', ts: sent.ts, channel: sent.channel });
-      record(personId, 'sent', { authors });
+      record(personId, 'sent', detail);
     } catch (error) {
       log.error?.(`[weekly-digest] sent but failed to record person=${personId}: ${error?.message}`);
       // 'sending' のまま残れば再実行でもスキップされる。可能なら unknown（要手動照合）に更新を試みる

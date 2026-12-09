@@ -17,10 +17,14 @@
 //   SLACK_BOT_TOKEN        Bot Token（live では必須。dry-run でも設定されていれば auth.test で疎通確認する）
 //   DIGEST_MODE            dry-run（既定）| live-test | live
 //   DIGEST_ONLY_PERSON_IDS live-test で送ってよい people.id（カンマ区切り）。明示同意したテスト受信者だけを書く
-import { runWeeklyDigest } from './weeklyDigest.js';
+//   DIGEST_WEEK            対象週を明示する（'YYYY-MM-DD' の月曜日）。手動の検証・再実行のときだけ一時的に設定し、終わったら消す
+//
+// 誤設定（不明なモード・空や不正な許可リスト・不正な週）のときは、DB・Gemini・Slack に触れずに終了する。
+import { runWeeklyDigest, weekFromKey } from './weeklyDigest.js';
 import { authTest, sendDm } from '../slack/client.js';
 
 const MODES = new Set(['dry-run', 'live-test', 'live']);
+const PERSON_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** 設定を検証し、足りなければ理由を返す（値そのものはログに出さない）。 */
 export function checkDigestConfig(env) {
@@ -35,7 +39,10 @@ export function checkDigestConfig(env) {
   const only = (env.DIGEST_ONLY_PERSON_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
   if (mode === 'live-test' && only.length === 0) missing.push('DIGEST_ONLY_PERSON_IDS');
   if (missing.length) return { mode, error: 'missing_config', missing };
-  return { mode, only: only.length ? only : undefined };
+  if (only.some(id => !PERSON_ID.test(id))) return { mode, error: 'invalid_digest_only_person_ids' };
+  const weekKey = env.DIGEST_WEEK?.trim() || undefined;
+  if (weekKey && !weekFromKey(weekKey)) return { mode, error: 'invalid_digest_week' };
+  return { mode, only: only.length ? only : undefined, ...(weekKey ? { weekKey } : {}) };
 }
 
 /** ログ用に、本文や人物情報を含めず件数だけに集計する。 */
@@ -60,6 +67,15 @@ export function createScheduledWeeklyDigest({ createRepository, createGemini, fe
       return { skipped: config.error };
     }
     const dryRun = config.mode === 'dry-run';
+    const now = new Date(event.scheduledTime);
+    if (config.weekKey) {
+      if (weekFromKey(config.weekKey).to.getTime() > now.getTime()) {
+        log.error('[weekly-digest] skipped: digest_week_not_finished');
+        return { skipped: 'digest_week_not_finished' };
+      }
+      // 消し忘れると毎週同じ週を処理し続ける（送信済みは二重送信しない）ため、毎回ログで知らせる
+      log.info?.(`[weekly-digest] week override DIGEST_WEEK=${config.weekKey} (remove after manual run)`);
+    }
 
     // Bot Token の疎通とワークスペース一致を確認する。live では不一致・失敗なら送信しない。
     if (env.SLACK_BOT_TOKEN) {
@@ -80,9 +96,9 @@ export function createScheduledWeeklyDigest({ createRepository, createGemini, fe
     const repo = createRepository(env.DB);
     const { summarize } = createGemini({ apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL, fetch: fetchImpl });
     const report = await runWeeklyDigest({
-      repo, summarize, dryRun, only: config.only,
+      repo, summarize, dryRun, only: config.only, weekKey: config.weekKey,
       allowedTeamId: env.ALLOWED_SLACK_TEAM_ID,
-      now: new Date(event.scheduledTime),
+      now,
       deliver: (slackUserId, payload) => sendDm(slackUserId, payload, env.SLACK_BOT_TOKEN, fetchImpl),
       // 個別ログに本文は含まれない（status/reason/person_idのみ）
       log: { info: () => {}, error: message => log.error(message) },
