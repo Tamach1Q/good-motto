@@ -5,17 +5,20 @@ import { createMemoryRepo, mockPosts, mockSummarize, mockPeople, MOCK_TEAM_ID } 
 import { targetWeek } from '../src/jobs/weeklyDigest.js';
 
 const NOW = Date.parse('2026-11-02T00:00:00Z'); // 月曜 09:00 JST（cron 0 0 * * 1）
-const [TANAKA] = mockPeople.map(p => p.id);
+const [TANAKA, , SUZUKI, , ITO] = mockPeople.map(p => p.id);
 const baseEnv = { DB: {}, ALLOWED_SLACK_TEAM_ID: MOCK_TEAM_ID, GEMINI_API_KEY: 'fake-key', GEMINI_MODEL: 'fake-model' };
 
-function harness({ authTeam = MOCK_TEAM_ID, postMessage = 'ok' } = {}) {
+function harness({ authTeam = MOCK_TEAM_ID, postMessage = 'ok', authFails = false, isBot = true } = {}) {
   const repo = createMemoryRepo({ posts: mockPosts(targetWeek(new Date(NOW))) });
   const calls = [];
   const logs = { info: [], error: [] };
   const fetch = async (url, init) => {
     const method = url.split('/').pop();
     calls.push({ method, body: JSON.parse(init.body), auth: init.headers.Authorization });
-    if (method === 'auth.test') return Response.json({ ok: true, team_id: authTeam, user_id: 'U00000BOT', bot_id: 'B00000BOT' });
+    if (method === 'auth.test') {
+      if (authFails) return Response.json({ ok: false, error: 'invalid_auth' });
+      return Response.json({ ok: true, team_id: authTeam, user_id: 'U00000BOT', ...(isBot ? { bot_id: 'B00000BOT' } : {}) });
+    }
     if (method === 'conversations.open') return Response.json({ ok: true, channel: { id: 'D00000MOCK' } });
     if (method === 'chat.postMessage') {
       if (postMessage === 'throw') throw new Error('network down');
@@ -30,7 +33,7 @@ function harness({ authTeam = MOCK_TEAM_ID, postMessage = 'ok' } = {}) {
     fetch,
     log: { info: m => logs.info.push(m), error: m => logs.error.push(m) },
   });
-  const run = env => scheduled({ scheduledTime: NOW }, env, { waitUntil: () => {} });
+  const run = (env, event = { scheduledTime: NOW }) => scheduled(event, env, { waitUntil: () => {} });
   return { repo, calls, logs, geminiArgs, run, sent: () => calls.filter(c => c.method === 'chat.postMessage') };
 }
 
@@ -44,7 +47,8 @@ test('config check: dry-run is default, live modes need token, live-test needs e
   assert.deepEqual(checkDigestConfig({ ...baseEnv, DIGEST_MODE: 'live' }).missing, ['SLACK_BOT_TOKEN']);
   assert.deepEqual(checkDigestConfig({ ...baseEnv, DIGEST_MODE: 'live-test', SLACK_BOT_TOKEN: 'xoxb-fake' }).missing, ['DIGEST_ONLY_PERSON_IDS']);
   assert.equal(checkDigestConfig({ ...baseEnv, DIGEST_MODE: 'yolo' }).error, 'invalid_digest_mode');
-  assert.deepEqual(checkDigestConfig({ ...baseEnv, DIGEST_MODE: 'live-test', SLACK_BOT_TOKEN: 'x', DIGEST_ONLY_PERSON_IDS: ' a , b ' }).only, ['a', 'b']);
+  const [A, B] = [mockPeople[0].id, mockPeople[1].id];
+  assert.deepEqual(checkDigestConfig({ ...baseEnv, DIGEST_MODE: 'live-test', SLACK_BOT_TOKEN: 'x', DIGEST_ONLY_PERSON_IDS: ` ${A} , ${B} ` }).only, [A, B]);
 });
 
 test('missing config skips without touching DB, Gemini or Slack', async () => {
@@ -105,4 +109,71 @@ test('an unexpected DB error aborts the run without throwing out of scheduled()'
   });
   await scheduled({ scheduledTime: NOW }, baseEnv, { waitUntil: () => {} });
   assert.deepEqual(logs, ['[weekly-digest] aborted: Error']);
+});
+
+// ---- Issue #20: 対象限定送信・誤設定・対象週の明示 ----
+
+const liveTest = ids => ({ ...baseEnv, SLACK_BOT_TOKEN: 'xoxb-fake', DIGEST_MODE: 'live-test', DIGEST_ONLY_PERSON_IDS: ids });
+
+test('#20 misconfiguration never sends and never touches DB, Gemini or Slack', async () => {
+  const cases = [
+    [{ ...baseEnv, SLACK_BOT_TOKEN: 'xoxb-fake', DIGEST_MODE: 'LIVE' }, 'invalid_digest_mode'],
+    [{ ...baseEnv, SLACK_BOT_TOKEN: 'xoxb-fake', DIGEST_MODE: 'live-test' }, 'missing_config'],
+    [liveTest(''), 'missing_config'],
+    [liveTest(' , ,'), 'missing_config'],
+    [liveTest('U00000MOCK1'), 'invalid_digest_only_person_ids'],
+    [liveTest(`${TANAKA},*`), 'invalid_digest_only_person_ids'],
+    [{ ...liveTest(TANAKA), DIGEST_WEEK: '2026-10-27' }, 'invalid_digest_week'], // 火曜日
+    [{ ...liveTest(TANAKA), DIGEST_WEEK: '2026/10/26' }, 'invalid_digest_week'],
+    [{ ...baseEnv, DIGEST_MODE: 'live' }, 'missing_config'], // Bot Tokenなし
+  ];
+  for (const [env, skipped] of cases) {
+    const h = harness();
+    assert.deepEqual(await h.run(env), { skipped }, JSON.stringify(env));
+    assert.equal(h.calls.length, 0);
+    assert.equal(h.geminiArgs.length, 0);
+    assert.deepEqual(h.repo.deliveries, {});
+  }
+});
+
+test('#20 live-test: bot of another workspace, non-bot token or auth failure sends nothing', async () => {
+  for (const [opts, skipped] of [[{ authTeam: 'T00OTHERWS' }, 'slack_team_mismatch'], [{ isBot: false }, 'slack_team_mismatch'], [{ authFails: true }, 'slack_auth_failed']]) {
+    const h = harness(opts);
+    assert.deepEqual(await h.run(liveTest(TANAKA)), { skipped });
+    assert.equal(h.sent().length, 0);
+    assert.equal(h.geminiArgs.length, 0);
+  }
+});
+
+test('#20 live-test: allowlisted but not consented / other workspace person gets no DM', async () => {
+  const h = harness();
+  const report = await h.run(liveTest(`${SUZUKI},${ITO}`));
+  assert.deepEqual(report.counts, { 'skipped:no_consent': 1, 'skipped:workspace_not_allowed': 1 });
+  assert.equal(h.sent().length, 0);
+  assert.deepEqual(h.repo.deliveries, {});
+});
+
+test('#20 live-test: people not on the allowlist are never processed', async () => {
+  const h = harness();
+  const report = await h.run(liveTest(TANAKA));
+  assert.equal(report.total, 1);
+  assert.equal(h.sent().length, 1);
+});
+
+test('#20 DIGEST_WEEK re-runs a specific finished week without double sending', async () => {
+  const h = harness();
+  const env = { ...liveTest(TANAKA), DIGEST_WEEK: '2026-10-26' };
+  const later = { scheduledTime: Date.parse('2026-11-16T00:00:00Z') }; // 3週間後の実行でも指定週を処理する
+  const scheduled = (event, e) => h.run(e, event);
+  assert.deepEqual((await scheduled(later, env)).counts, { sent: 1 });
+  assert.equal((await scheduled(later, env)).week, '2026-10-26');
+  assert.deepEqual((await scheduled(later, env)).counts, { 'skipped:already_sent': 1 });
+  assert.equal(h.sent().length, 1);
+  assert.ok(h.logs.info.some(m => m.includes('week override DIGEST_WEEK=2026-10-26')));
+});
+
+test('#20 DIGEST_WEEK for an unfinished week is refused', async () => {
+  const h = harness();
+  assert.deepEqual(await h.run({ ...liveTest(TANAKA), DIGEST_WEEK: '2026-11-02' }), { skipped: 'digest_week_not_finished' });
+  assert.equal(h.calls.length, 0);
 });

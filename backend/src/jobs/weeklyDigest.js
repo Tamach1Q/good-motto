@@ -11,6 +11,12 @@ export const MIN_DISTINCT_AUTHORS = 3;
 const MAX_SUMMARY_CHARS = 400;
 const SIDES = ['good', 'motto'];
 
+const weekLabel = d => new Date(d.getTime() + JST_OFFSET_MS).toISOString().slice(0, 10);
+function weekStartingAt(from) {
+  const to = new Date(from.getTime() + 7 * DAY_MS);
+  return { key: weekLabel(from), from, to, startLabel: weekLabel(from), endLabel: weekLabel(new Date(to.getTime() - DAY_MS)) };
+}
+
 /**
  * 実行時刻 now の直前の「月曜0時(JST)〜翌月曜0時(JST)」を対象週とする。
  * 月曜09:00 JST に実行すると、前週の月〜日が対象になる。
@@ -19,10 +25,15 @@ export function targetWeek(now = new Date()) {
   const jst = new Date(now.getTime() + JST_OFFSET_MS);
   const sinceMonday = (jst.getUTCDay() + 6) % 7;
   const thisMondayJst = Date.UTC(jst.getUTCFullYear(), jst.getUTCMonth(), jst.getUTCDate() - sinceMonday);
-  const to = new Date(thisMondayJst - JST_OFFSET_MS);
-  const from = new Date(to.getTime() - 7 * DAY_MS);
-  const label = d => new Date(d.getTime() + JST_OFFSET_MS).toISOString().slice(0, 10);
-  return { key: label(from), from, to, startLabel: label(from), endLabel: label(new Date(to.getTime() - DAY_MS)) };
+  return weekStartingAt(new Date(thisMondayJst - JST_OFFSET_MS - 7 * DAY_MS));
+}
+
+/** 週キー 'YYYY-MM-DD'（JSTの月曜日）から対象週を作る。実在しない日付・月曜以外は null。 */
+export function weekFromKey(key) {
+  if (typeof key !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(key)) return null;
+  const date = new Date(`${key}T00:00:00Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== key || date.getUTCDay() !== 1) return null;
+  return weekStartingAt(new Date(date.getTime() - JST_OFFSET_MS));
 }
 
 /** Slack に出す本文。plain_text のみでメンション・リンク展開をさせない。 */
@@ -160,13 +171,17 @@ async function releaseClaim(repo, personId, weekKey, reason, log) {
  * @param {Function} [deps.deliver] (slackUserId, payload) => Promise<{channel, ts}>（dryRun時は不要）
  * @param {boolean} [deps.dryRun=true] 送信も送信履歴の記録もしない
  * @param {string[]} [deps.only]   対象人物IDを限定（テスト送信用）
+ * @param {string} [deps.weekKey]  対象週を明示する（'YYYY-MM-DD' の月曜日）。省略時は now の前週。終わっていない週は指定できない
  */
 export async function runWeeklyDigest({
-  repo, summarize, deliver, allowedTeamId, now = new Date(), dryRun = true, only, minAuthors = MIN_DISTINCT_AUTHORS, log = console,
+  repo, summarize, deliver, allowedTeamId, now = new Date(), dryRun = true, only, weekKey, minAuthors = MIN_DISTINCT_AUTHORS, log = console,
 }) {
   if (!allowedTeamId) throw new Error('allowedTeamId (ALLOWED_SLACK_TEAM_ID) is required');
   if (!dryRun && typeof deliver !== 'function') throw new Error('deliver is required when dryRun=false');
-  const week = targetWeek(now);
+  if (only !== undefined && (!Array.isArray(only) || only.length === 0)) throw new Error('only must be a non-empty array when given');
+  const week = weekKey === undefined ? targetWeek(now) : weekFromKey(weekKey);
+  if (!week) throw new Error('weekKey must be a Monday in YYYY-MM-DD');
+  if (week.to.getTime() > now.getTime()) throw new Error('weekKey must be a finished week');
   const posts = (await repo.listPersonPosts({ from: week.from, to: week.to })).filter(p => p.target_type === 'person');
   const byPerson = new Map();
   for (const post of posts) {

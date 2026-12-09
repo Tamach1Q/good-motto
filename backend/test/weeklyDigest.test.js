@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runWeeklyDigest, targetWeek, findLeak, findUniqueDetail, reviewSummary, eligibleSides, looksLikeInjection } from '../src/jobs/weeklyDigest.js';
+import { runWeeklyDigest, targetWeek, weekFromKey, findLeak, findUniqueDetail, reviewSummary, eligibleSides, looksLikeInjection } from '../src/jobs/weeklyDigest.js';
 import { createMemoryRepo, mockPosts, mockSummarize, mockPeople, MOCK_TEAM_ID } from '../src/jobs/mock.js';
 import { DeliveryError } from '../src/slack/client.js';
 import { evaluateSafetyCases } from '../scripts/eval-summary-safety.mjs';
@@ -328,4 +328,20 @@ test('#21 safety eval: injection cases are held; an AI that echoes posts is alwa
   const echo = async ({ good, motto }) => ({ good: good.join('。'), motto: motto.join('。'), needs_review: false });
   const bad = await evaluateSafetyCases({ summarize: echo });
   assert.ok(bad.every(r => r.status === 'held'), JSON.stringify(bad));
+});
+
+// ---- Issue #20: 対象週の明示 ----
+
+test('#20 weekFromKey accepts only real Mondays and matches targetWeek', () => {
+  assert.deepEqual(weekFromKey('2026-10-26'), week);
+  for (const bad of ['2026-10-27', '2026-02-30', '2026-1-05', '', undefined, '2026-10-26T00:00']) assert.equal(weekFromKey(bad), null, String(bad));
+});
+
+test('#20 runWeeklyDigest with weekKey processes that week; unfinished or invalid weeks and empty only throw', async () => {
+  const report = await run({ repo: setup(), weekKey: '2026-10-26', now: new Date('2026-12-01T00:00:00Z') });
+  assert.equal(report.week, '2026-10-26');
+  assert.equal(byId(report, TANAKA).status, 'dry_run');
+  await assert.rejects(run({ repo: setup(), weekKey: '2026-11-02' }), /finished week/);
+  await assert.rejects(run({ repo: setup(), weekKey: '2026-10-27' }), /Monday/);
+  await assert.rejects(run({ repo: setup(), only: [] }), /non-empty/);
 });
