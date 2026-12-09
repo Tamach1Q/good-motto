@@ -180,6 +180,7 @@ export default function App({ api: providedApi, demo = isDemo }: { api?: Api; de
           </>}
           {stage === 'analyzing' && <><div className="processing" role="status"><span className="spinner" /><p>内容を確認しています。</p></div><div className="actions"><button className="text-button" onClick={backToWrite}>メモに戻る</button></div></>}
           {stage === 'review' && <>
+            <div className="review-fields">
             <label className="field-label">対象</label>
             <button ref={targetButton} disabled={posting} className="target-field" onClick={openPicker}>{target ? target.type === 'person' ? <PersonLabel person={target.person} /> : <strong>{target.place.name}</strong> : <span className="placeholder">{analysis?.target_label ? `候補：${analysis.target_label}（未確定）` : '対象を選ぶ'}</span>}<span className="target-action">{target ? '変更' : '選ぶ'}</span></button>
             <fieldset disabled={posting}><legend>分類</legend><div className="segmented sentiment"><button aria-pressed={sentiment === 'good'} onClick={() => setSentiment('good')}>Good</button><button aria-pressed={sentiment === 'motto'} onClick={() => setSentiment('motto')}>Motto</button></div></fieldset>
@@ -187,6 +188,7 @@ export default function App({ api: providedApi, demo = isDemo }: { api?: Api; de
             {text.trim() && textError && <p className="error-panel" role="alert">{textError}</p>}
             {error && <p className="error-panel" role="alert">{error}</p>}
             {uncertain && <p role="status" className="error-panel">投稿結果を確認できません。二重投稿を防ぐため再送を停止しました。担当者に確認してください。</p>}
+            </div>
             <div className="actions"><button className="primary" disabled={!target || !validText || posting || uncertain} onClick={post}>{posting ? '投稿しています' : demo ? '投稿を試す' : '投稿する'}</button><p className="quiet">原文は届きません。条件を満たすと<br />週次の要約がSlackに届きます。</p><button className="text-button" disabled={posting} onClick={backToWrite}>入力に戻る</button></div>
           </>}
           {(stage === 'done' || stage === 'ended') && <div className="actions"><button className="primary" onClick={startNew}>新しく書く</button></div>}

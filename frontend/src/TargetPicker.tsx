@@ -105,6 +105,7 @@ export default function TargetPicker({ api, initialType, onSelect, onCancel, onA
         {query && <button className="clear" aria-label="検索語を消す" onClick={() => { invalidate(); setQuery(''); input.current?.focus(); }}>×</button>}
       </div>
     </> : <p className="field-label">場所を選ぶ</p>}
+    <div className="picker-body">
     <div className="search-status" role="status" aria-live="polite">
       {status === 'loading' && <><span className="spinner small" /> 候補を検索しています</>}
       {status === 'ready' && count === 0 && <div className="empty-state">
@@ -122,6 +123,7 @@ export default function TargetPicker({ api, initialType, onSelect, onCancel, onA
     <div id="target-results" role="listbox" aria-label={type === 'person' ? 'Slackメンバー候補' : '場所の候補'}>
       {status === 'ready' && (type === 'person' ? people.map((person, i) => <button type="button" role="option" disabled={blocked[i]} aria-disabled={blocked[i]} aria-describedby={blocked[i] ? 'identity-hint' : undefined} aria-selected={active === i} id={`target-${i}`} key={person.id} className="candidate" onClick={() => select(i)}><PersonLabel person={person} />{blocked[i] ? <span className="candidate-state">確認が必要</span> : <span className="candidate-arrow" aria-hidden="true">→</span>}</button>)
         : places.map((place, i) => <button type="button" role="option" aria-selected={active === i} id={`target-${i}`} key={place.id} className="candidate" onClick={() => select(i)}><span className="avatar" aria-hidden="true">場</span><strong>{place.name}</strong><span className="candidate-arrow" aria-hidden="true">→</span></button>))}
+    </div>
     </div>
     <button className="text-button picker-footer" onClick={onCancel}>戻る</button>
   </section>;
