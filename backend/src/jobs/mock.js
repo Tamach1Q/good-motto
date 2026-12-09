@@ -21,12 +21,12 @@ export function mockPosts(week) {
   const post = (id, authorN, target, sentiment, text, d) =>
     ({ id, author_person_id: author(authorN), target_type: 'person', target_id: target, sentiment, text, created_at: dayOf(d) });
   return [
-    // 田中: 独立した投稿者3人 → 送信対象
+    // 田中: Goodは独立した投稿者3人 → Goodだけ送信対象。Mottoは1人なので出さない
     post('post_m01', 1, TANAKA, 'good', '共用スペースの片付けを率先してやってくれて助かった', 1),
     post('post_m02', 2, TANAKA, 'good', '困っていたら声をかけてくれた', 2),
     post('post_m03', 3, TANAKA, 'motto', '夜遅くの通話の声がもう少し小さいと嬉しい', 3),
     post('post_m04', 3, TANAKA, 'good', 'ゴミ出しありがとう', 4),
-    // 佐藤: 投稿者2人 → 保留
+    // 佐藤: Good・Mottoとも投稿者1人 → 保留
     post('post_m05', 1, SATO, 'good', '発表資料がわかりやすかった', 2),
     post('post_m06', 2, SATO, 'motto', '集合時間を守ってほしい', 5),
     // 鈴木: 受信に未同意 → 送信しない
