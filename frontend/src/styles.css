@@ -70,3 +70,10 @@ button,summary{touch-action:manipulation}.utility-menu summary{min-height:44px;m
   .stage-write .actions{padding-top:8px}.primary{min-height:44px;padding:9px 14px}
   .topbar{height:32px}.picker{padding-top:0}.picker .segmented{margin-bottom:8px}
 }
+
+/* キーボード表示中は入力に集中し、閉じてから操作を選ぶ。候補の選択は残す。 */
+@media (max-width:600px), (max-width:1000px) and (max-height:500px) and (pointer:coarse) {
+  html[data-keyboard=true] .screen>.actions,
+  html[data-keyboard=true] .picker-footer,
+  html[data-keyboard=true] .utility-menu{display:none}
+}
