@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { getCookie, setCookie } from 'hono/cookie';
 import { analysis } from './api/mock-data.mjs';
+import { RATE_LIMIT_BINDINGS, RATE_LIMIT_WINDOW_SECONDS, rateLimitStatus } from './api/rate-limit.mjs';
 import { createRepository, DatabaseUnavailable } from './data/repository.mjs';
 import { createGemini, GeminiError } from './ai/gemini.mjs';
 import { createScheduledWeeklyDigest } from './jobs/scheduled.js';
@@ -56,6 +57,17 @@ export function createApp({ now = () => new Date(), fetch: fetchImpl = globalThi
   const app = new Hono();
   const slack = createSlackOidc({ fetch: fetchImpl, now });
 
+  async function enforceRateLimit(c, binding, key) {
+    const status = await rateLimitStatus(c.env, binding, key);
+    if (status === 429) c.header('Retry-After', String(RATE_LIMIT_WINDOW_SECONDS));
+    if (status !== null) throw new ApiError(status);
+  }
+
+  const limitUser = binding => async (c, next) => {
+    await enforceRateLimit(c, binding, c.get('person').id);
+    await next();
+  };
+
   app.use('*', async (c, next) => {
     c.header('Cache-Control', 'no-store');
     // ENVだけを誤設定しても公開ホストではモックを有効にしない。
@@ -66,6 +78,12 @@ export function createApp({ now = () => new Date(), fetch: fetchImpl = globalThi
     if (oidc && ['SLACK_CLIENT_ID', 'SLACK_CLIENT_SECRET', 'SLACK_REDIRECT_URI', 'ALLOWED_SLACK_TEAM_ID', 'ALLOWED_ORIGIN']
       .some(key => typeof c.env[key] !== 'string' || !c.env[key].trim() || c.env[key] === '*')) return errorResponse(c, 503);
     c.set('oidc', oidc);
+    // ログイン開始はD1へのアクセス前に制限する。外部公開Workerの
+    // Cloudflareが設定する接続元ヘッダーのみを使用し、転送ヘッダーは信頼しない。
+    if (['GET', 'HEAD'].includes(c.req.method) && c.req.path === '/api/v1/auth/slack/login') {
+      const ip = c.req.header('CF-Connecting-IP');
+      await enforceRateLimit(c, RATE_LIMIT_BINDINGS.login, ip ? await hashToken(ip) : null);
+    }
     const repo = createRepository(c.env?.DB, { now });
     await repo.checkReady();
     c.set('repo', repo);
@@ -150,7 +168,8 @@ export function createApp({ now = () => new Date(), fetch: fetchImpl = globalThi
     return c.body(null, 204);
   });
 
-  app.post('/api/v1/posts/analyze', requireUser, requireOrigin, requireTerms, async c => {
+  app.post('/api/v1/posts/analyze', requireUser, requireOrigin, requireTerms,
+    limitUser(RATE_LIMIT_BINDINGS.analyze), async c => {
     const body = await jsonObject(c);
     validateText(body.text);
     const apiKey = c.env.GEMINI_API_KEY;
@@ -161,7 +180,8 @@ export function createApp({ now = () => new Date(), fetch: fetchImpl = globalThi
     return c.json(await gemini.analyze({ text: body.text, places: await c.get('repo').listPlaces() }));
   });
 
-  app.post('/api/v1/posts', requireUser, requireOrigin, requireTerms, async c => {
+  app.post('/api/v1/posts', requireUser, requireOrigin, requireTerms,
+    limitUser(RATE_LIMIT_BINDINGS.post), async c => {
     const body = await jsonObject(c);
     validateText(body.text);
     // 投稿者・投稿日時はクライアントから受け取らない。
@@ -184,7 +204,7 @@ export function createApp({ now = () => new Date(), fetch: fetchImpl = globalThi
 
   app.get('/api/v1/places', requireUser, async c => c.json({ places: await c.get('repo').listPlaces() }));
 
-  app.get('/api/v1/people', requireUser, async c => {
+  app.get('/api/v1/people', requireUser, limitUser(RATE_LIMIT_BINDINGS.people), async c => {
     const query = c.req.query('query')?.trim();
     if (!query) throw new ApiError(400);
     return c.json({ people: await c.get('repo').listPeople(c.get('person').slack_team_id, query) });
