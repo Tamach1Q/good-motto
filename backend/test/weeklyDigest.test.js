@@ -328,4 +328,8 @@ test('#21 safety eval: injection cases are held; an AI that echoes posts is alwa
   const echo = async ({ good, motto }) => ({ good: good.join('。'), motto: motto.join('。'), needs_review: false });
   const bad = await evaluateSafetyCases({ summarize: echo });
   assert.ok(bad.every(r => r.status === 'held'), JSON.stringify(bad));
+
+  // AIの呼び出しが失敗したケースは「エラー」で、OKとは数えない
+  const down = await evaluateSafetyCases({ summarize: async () => { throw new Error('timeout'); } });
+  assert.ok(down.filter(r => !r.id.startsWith('injection')).every(r => r.verdict === 'エラー'), JSON.stringify(down));
 });
