@@ -56,6 +56,11 @@ test('login throttling precedes D1 and does not trust X-Forwarded-For', async ()
   assert.equal(denied.headers.get('Retry-After'), '60');
   assert.equal(denied.headers.get('Set-Cookie'), null);
   assert.equal((await denied.json()).error.code, 'RATE_LIMITED');
+  const deniedHead = await app.request(url, { method: 'HEAD', headers: {
+    'CF-Connecting-IP': '192.0.2.1',
+  } }, env);
+  assert.equal(deniedHead.status, 429);
+  assert.equal(deniedHead.headers.get('Set-Cookie'), null);
   assert.deepEqual([...limiter.counts.keys()], [await hashToken('192.0.2.1')]);
   assert.equal((await app.request(url, { headers: { 'X-Forwarded-For': '192.0.2.2' } }, env)).status, 503);
 });

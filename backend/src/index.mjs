@@ -80,7 +80,7 @@ export function createApp({ now = () => new Date(), fetch: fetchImpl = globalThi
     c.set('oidc', oidc);
     // ログイン開始はD1へのアクセス前に制限する。外部公開Workerの
     // Cloudflareが設定する接続元ヘッダーのみを使用し、転送ヘッダーは信頼しない。
-    if (c.req.method === 'GET' && c.req.path === '/api/v1/auth/slack/login') {
+    if (['GET', 'HEAD'].includes(c.req.method) && c.req.path === '/api/v1/auth/slack/login') {
       const ip = c.req.header('CF-Connecting-IP');
       await enforceRateLimit(c, RATE_LIMIT_BINDINGS.login, ip ? await hashToken(ip) : null);
     }
