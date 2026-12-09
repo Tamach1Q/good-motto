@@ -67,7 +67,7 @@ if (send) {
 const nameOf = id => mockPeople.find(p => p.id === id)?.display_name ?? '?';
 console.log(`対象週: ${report.week}〜（${report.dry_run ? 'dry-run：送信しません' : '実送信'}）`);
 for (const r of report.results) {
-  console.log(`\n■ ${nameOf(r.person_id)} (${r.person_id}): ${r.status}${r.reason ? ` (${r.reason})` : ''}${r.authors != null ? ` 投稿者${r.authors}人` : ''}`);
+  console.log(`\n■ ${nameOf(r.person_id)} (${r.person_id}): ${r.status}${r.reason ? ` (${r.reason})` : ''}${r.authors ? ` 投稿者 Good${r.authors.good}人/Motto${r.authors.motto}人` : ''}${r.omitted ? ` 非表示: ${r.omitted.join(',')}` : ''}`);
   if (r.preview) console.log(r.preview.replace(/^/gm, '   '));
 }
 if (report.results.some(r => r.status === 'failed' || r.status === 'unknown')) process.exitCode = 1;
