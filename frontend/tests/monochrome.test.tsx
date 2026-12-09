@@ -17,6 +17,7 @@ function makeApi(): Api {
 it('チェックなしで分類し、Good/Mottoで表情が切り替わる', async () => {
   const user = userEvent.setup(), api = makeApi();
   const { container } = render(<App api={api} demo />);
+  expect(screen.getByText('デモ', { exact: true })).toBeVisible();
   expect(container.querySelector('.face')).toHaveAttribute('data-expression', 'neutral');
   await user.type(screen.getByLabelText('メモの本文'), 'ありがとう');
   await user.click(screen.getByRole('button', { name: 'AIで分類する' }));
@@ -31,6 +32,7 @@ it('チェックなしで分類し、Good/Mottoで表情が切り替わる', asy
   await user.click(await screen.findByRole('option', { name: /共用キッチン/ }));
   await user.click(screen.getByRole('button', { name: '投稿を試す' }));
   await screen.findByRole('heading', { name: '投稿を試しました' });
+  expect(screen.getByText('デモ', { exact: true })).toBeVisible();
   expect(container.querySelector('.face')).toHaveAttribute('data-expression', 'neutral');
   expect(api.post).toHaveBeenCalledWith({ text: 'ありがとう', sentiment: 'motto', target_type: 'place', target_id: 'kitchen' });
 });

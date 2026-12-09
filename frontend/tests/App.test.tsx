@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
@@ -18,7 +18,7 @@ function makeApi(): Api {
     preferences: vi.fn().mockImplementation(input => Promise.resolve({ person_id: 'self', display_name: '利用者', ...input })),
     logout: vi.fn().mockResolvedValue(undefined),
     analyze: vi.fn().mockResolvedValue({ sentiment: 'motto', target_type: 'person', target_id: 'ai-guessed-id', target_label: '田中さん' }),
-    people: vi.fn().mockResolvedValue([{ id: 'person_001', name: '田中 太郎' }, { id: 'person_003', name: '田中 太郎' }]),
+    people: vi.fn().mockResolvedValue([{ id: 'person_001', name: '田中 太郎', username: 'tanaka.a', workspace_label: 'テスト学校' }, { id: 'person_003', name: '田中 太郎', username: 'tanaka.b', workspace_label: 'テスト学校' }]),
     places: vi.fn().mockResolvedValue([{ id: 'kitchen', name: '共用キッチン' }]),
     post: vi.fn().mockResolvedValue({ post_id: 'post_001', status: 'created' }),
   };
@@ -66,8 +66,12 @@ describe('投稿の流れ', () => {
     expect(screen.getByRole('button', { name: '投稿する' })).toBeDisabled();
     await user.click(screen.getByRole('button', { name: /候補：田中さん/ }));
     await user.type(screen.getByRole('combobox'), '田');
-    const option = await screen.findByRole('option', { name: /person_003/ });
+    const option = await screen.findByRole('option', { name: /@tanaka.b/ });
     await user.click(option);
+    const selected = screen.getByRole('button', { name: /田中 太郎.*変更/ });
+    expect(within(selected).getByText('@tanaka.b')).toBeVisible();
+    expect(within(selected).getByText('テスト学校')).toBeVisible();
+    expect(screen.queryByText('デモ', { exact: true })).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Good' }));
     await user.click(screen.getByRole('button', { name: '投稿する' }));
     await screen.findByRole('heading', { name: '投稿しました' });

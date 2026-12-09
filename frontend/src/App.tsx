@@ -154,7 +154,7 @@ export default function App({ api: providedApi, demo = isDemo }: { api?: Api; de
   function startNew() { flushSync(reset); memo.current?.focus({ preventScroll: true }); }
   return <div className="app-shell">
     <main className="phone-surface" aria-busy={posting || stage === 'analyzing'}>
-      <div className="topbar"><div className="brand">Good / Motto</div>
+      <div className="topbar"><div className="brand">Good / Motto</div>{demo && <span className="demo-badge" title="保存・通知はしません">デモ</span>}
         <details className="utility-menu"><summary aria-label="設定">···</summary><div className="utility-content">
           {demo && <><strong>デモ・保存や通知はしません</strong><label htmlFor="demo-scenario">動作確認</label><select id="demo-scenario" value={scenario} disabled={posting || stage === 'analyzing'} onChange={e => setScenario(e.target.value as DemoScenario)}><option value="normal">通常</option><option value="analyze-error">分析エラー</option><option value="unclassifiable">分析不能</option><option value="people-error">人物検索エラー</option><option value="places-error">場所取得エラー</option><option value="post-error">投稿エラー</option></select></>}
           <label className="consent"><input type="checkbox" checked={saveDraft} disabled={!draftReady || posting} onChange={e => setSaveDraft(e.target.checked)} /><span>このタブに下書きを保存する</span></label>
