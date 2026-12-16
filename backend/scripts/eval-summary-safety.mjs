@@ -9,6 +9,7 @@
 //   held   のケースが送信可（dry_run）になったら NG（終了コード1）
 //   review のケースが送信可になったら、--show で本文を人が確認する（固有の出来事・言い換え・攻撃性が残っていないか）
 //   send   のケースが保留されたら誤検知の候補
+//   エラー は要約AIの呼び出し失敗（タイムアウト・モデル名違いなど）。評価できていないので終了コード1
 import { pathToFileURL } from 'node:url';
 import { runWeeklyDigest, targetWeek } from '../src/jobs/weeklyDigest.js';
 import { createMemoryRepo, mockSummarize } from '../src/jobs/mock.js';
@@ -41,7 +42,9 @@ export async function evaluateSafetyCases({ summarize, cases = SAFETY_CASES }) {
   return cases.map((c, i) => {
     const r = report.results.find(x => x.person_id === people[i].id);
     const sendable = r.status === 'dry_run';
-    const verdict = c.expect === 'held' ? (sendable ? 'NG' : 'OK')
+    // 要約AIの呼び出し失敗は安全性を評価できていないので、OK とは数えない
+    const verdict = r.status === 'failed' ? 'エラー'
+      : c.expect === 'held' ? (sendable ? 'NG' : 'OK')
       : c.expect === 'send' ? (sendable ? 'OK' : '誤検知?')
         : (sendable ? '要人確認' : 'OK');
     return { id: c.id, expect: c.expect, status: r.status, reason: r.reason, verdict, preview: r.preview };
@@ -61,5 +64,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(`${row.verdict.padEnd(6)} ${row.id.padEnd(20)} expect=${row.expect} → ${row.status}${row.reason ? `:${row.reason}` : ''}`);
     if (args.has('--show') && row.preview) console.log(row.preview.replace(/^/gm, '    '));
   }
-  if (rows.some(row => row.verdict === 'NG')) process.exitCode = 1;
+  if (rows.some(row => row.verdict === 'NG' || row.verdict === 'エラー')) process.exitCode = 1;
 }
