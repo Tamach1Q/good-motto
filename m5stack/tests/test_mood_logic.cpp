@@ -53,6 +53,70 @@ int main() {
     if (!passed) ++failures;
   }
 
-  printf("%zu tests, %d failures\n", caseCount, failures);
+  // Hotspot selection tests (Pattern B)
+  {
+    const PlaceMoodInput places[] = {
+        {"laundry", "洗濯室", 14, 4, true},
+        {"kitchen", "共用キッチン", 5, 15, true},
+        {"lounge", "談話室", 1, 1, true},
+    };
+    const HotspotResult res = evaluateHotspot(places, 3);
+    const bool passed = res.found && res.focusIndex == 1 &&
+                        res.overallState == DISPLAY_RED && res.hasHotspot;
+    printf("%s: hotspot picks lowest good rate (kitchen RED)\n",
+           passed ? "PASS" : "FAIL");
+    if (!passed) ++failures;
+  }
+
+  {
+    const PlaceMoodInput places[] = {
+        {"laundry", "洗濯室", 15, 5, true},
+        {"kitchen", "共用キッチン", 14, 6, true},
+    };
+    const HotspotResult res = evaluateHotspot(places, 2);
+    const bool passed = res.found && res.focusIndex == 1 &&
+                        res.overallState == DISPLAY_GREEN && !res.hasHotspot;
+    printf("%s: all green has no hotspot\n", passed ? "PASS" : "FAIL");
+    if (!passed) ++failures;
+  }
+
+  {
+    const PlaceMoodInput places[] = {
+        {"laundry", "洗濯室", 4, 4, true},   // 50% (8 total)
+        {"kitchen", "共用キッチン", 10, 10, true},  // 50% (20 total, more motto)
+    };
+    const HotspotResult res = evaluateHotspot(places, 2);
+    const bool passed = res.found && res.focusIndex == 1 &&
+                        res.overallState == DISPLAY_YELLOW && res.hasHotspot;
+    printf("%s: tie breaks by higher mottoCount\n",
+           passed ? "PASS" : "FAIL");
+    if (!passed) ++failures;
+  }
+
+  {
+    const PlaceMoodInput places[] = {
+        {"laundry", "洗濯室", 1, 2, true},
+        {"kitchen", "共用キッチン", 0, 0, true},
+    };
+    const HotspotResult res = evaluateHotspot(places, 2);
+    const bool passed = res.found && res.overallState == DISPLAY_GRAY &&
+                        !res.hasHotspot;
+    printf("%s: all under 5 posts returns GRAY\n",
+           passed ? "PASS" : "FAIL");
+    if (!passed) ++failures;
+  }
+
+  {
+    const PlaceMoodInput places[] = {
+        {"laundry", "洗濯室", 0, 0, false},
+    };
+    const HotspotResult res = evaluateHotspot(places, 1);
+    const bool passed = !res.found && res.overallState == DISPLAY_ERROR;
+    printf("%s: all invalid returns ERROR\n", passed ? "PASS" : "FAIL");
+    if (!passed) ++failures;
+  }
+
+  const size_t totalTests = caseCount + 5;
+  printf("%zu tests, %d failures\n", totalTests, failures);
   return failures == 0 ? 0 : 1;
 }
