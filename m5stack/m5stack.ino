@@ -1,20 +1,29 @@
 #include <ArduinoJson.h>
 #include <Avatar.h>
+#include <HTTPClient.h>
 #include <M5Unified.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <time.h>
 
 #include "mood_logic.h"
+#if __has_include("phase2_config.h")
+#include "phase2_config.h"
+#define PHASE2_ENABLED 1
+#else
+#define PHASE2_ENABLED 0
+#endif
 
 // ============================================================
-// GOOD / MOTTO Core2 - Stack-chan (offline mock)
+// GOOD / MOTTO Core2 - Stack-chan (Phase 1 mock / Phase 2 HTTPS)
 //
-// Placed at a specific location ("laundry"). Fetches counts for
-// this place and expresses the local mood via Stack-chan's
-// facial expression, background color, and speech bubble.
+// Offline mock by default. When local phase2_config.h exists,
+// connects to Wi-Fi, syncs NTP clock, and polls
+// GET /api/v1/places/{id}/counts every 5 minutes over HTTPS.
 // ============================================================
 
 using namespace m5avatar;
 
-const char *DEVICE_PLACE_ID = "laundry";
 const size_t MOCK_CASE_COUNT = 5;
 
 struct PlaceCounts {
@@ -40,7 +49,8 @@ const char *const MOCK_JSON_CASES[MOCK_CASE_COUNT] = {
     R"json({"place_id":"laundry","period_days":7,"good_count":0,"motto_count":0,"updated_at":"2026-12-16T12:20:00Z"})json",
 };
 
-bool parseCountsJson(const String &json, PlaceCounts &out, String &errorCode) {
+bool parseCountsJson(const String &json, const char *expectedPlace,
+                     PlaceCounts &out, String &errorCode) {
   JsonDocument document;
   DeserializationError error = deserializeJson(document, json);
   if (error) {
@@ -64,7 +74,8 @@ bool parseCountsJson(const String &json, PlaceCounts &out, String &errorCode) {
   const char *updatedAt = document["updated_at"].as<const char *>();
 
   if (periodDays <= 0 || good < 0 || motto < 0 ||
-      String(placeId) != DEVICE_PLACE_ID || String(updatedAt).length() == 0) {
+      good > UINT32_MAX || motto > UINT32_MAX ||
+      String(placeId) != expectedPlace || String(updatedAt).length() == 0) {
     errorCode = "INVALID_VALUE";
     return false;
   }
@@ -89,8 +100,8 @@ class MockCountsProvider : public CountsProvider {
  public:
   FetchResult fetch() override {
     FetchResult result;
-    result.ok = parseCountsJson(MOCK_JSON_CASES[index_], result.counts,
-                                result.errorCode);
+    result.ok = parseCountsJson(MOCK_JSON_CASES[index_], "laundry",
+                                result.counts, result.errorCode);
     return result;
   }
 
@@ -109,7 +120,69 @@ class MockCountsProvider : public CountsProvider {
 };
 
 MockCountsProvider mockProvider;
+
+#if PHASE2_ENABLED
+class HttpsCountsProvider : public CountsProvider {
+ public:
+  const char *name() const override { return "HTTPS"; }
+
+  FetchResult fetch() override {
+    FetchResult result{};
+    const String origin(PHASE2_API_ORIGIN);
+    const String place(PHASE2_PLACE_ID);
+    if (!origin.startsWith("https://") || origin.length() <= 8 ||
+        origin.indexOf('/', 8) >= 0 || origin.indexOf('@') >= 0 ||
+        origin.indexOf('?') >= 0 || origin.indexOf('#') >= 0 ||
+        !place.length() || !PHASE2_DEVICE_KEY[0] || !PHASE2_ROOT_CA[0]) {
+      result.errorCode = "INVALID CONFIG";
+      return result;
+    }
+    for (char ch : place) {
+      if (!(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') &&
+          !(ch >= '0' && ch <= '9') && ch != '-' && ch != '_') {
+        result.errorCode = "INVALID PLACE ID";
+        return result;
+      }
+    }
+
+    WiFiClientSecure client;
+    client.setCACert(PHASE2_ROOT_CA);
+    client.setHandshakeTimeout(5);
+    HTTPClient http;
+    http.setConnectTimeout(5000);
+    http.setTimeout(5000);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    if (!http.begin(client, origin + "/api/v1/places/" + place + "/counts")) {
+      result.errorCode = "HTTPS SETUP ERROR";
+      return result;
+    }
+    http.addHeader("Authorization", String("Bearer ") + PHASE2_DEVICE_KEY);
+    const int status = http.GET();
+    if (status == HTTP_CODE_OK) {
+      result.ok = parseCountsJson(http.getString(), PHASE2_PLACE_ID,
+                                  result.counts, result.errorCode);
+    } else {
+      result.errorCode = status > 0 ? String("HTTP ") + status : "HTTPS FAILED";
+    }
+    http.end();
+    return result;
+  }
+};
+
+HttpsCountsProvider httpsProvider;
+CountsProvider *countsProvider = &httpsProvider;
+constexpr uint32_t POLL_INTERVAL_MS = 5UL * 60 * 1000;
+constexpr uint32_t CONNECTION_RETRY_MS = 15000;
+uint32_t lastFetchAt = 0;
+uint32_t lastWifiAttemptAt = 0;
+bool fetchPending = true;
+String lastStatusMessage = "";
+#else
 CountsProvider *countsProvider = &mockProvider;
+#endif
+
+bool hasValidData = false;
+DisplayState lastValidState = DISPLAY_GRAY;
 
 Avatar avatar;
 ColorPalette paletteGreen;
@@ -164,7 +237,7 @@ const char *speechForState(DisplayState state) {
   }
 }
 
-void applyAvatarState(DisplayState state) {
+void applyAvatarState(DisplayState state, const char *customSpeech = nullptr) {
   switch (state) {
     case DISPLAY_GREEN:
       avatar.setExpression(Expression::Happy);
@@ -187,22 +260,29 @@ void applyAvatarState(DisplayState state) {
       avatar.setColorPalette(paletteRed);
       break;
   }
-  avatar.setSpeechText(speechForState(state));
+  avatar.setSpeechText(customSpeech ? customSpeech : speechForState(state));
 }
 
 void loadCurrentCase() {
   FetchResult result = countsProvider->fetch();
   if (!result.ok) {
-    Serial.printf("Provider error: %s\n", result.errorCode.c_str());
-    applyAvatarState(DISPLAY_ERROR);
+    Serial.printf("Provider error (%s): %s\n", countsProvider->name(),
+                  result.errorCode.c_str());
+    if (hasValidData) {
+      applyAvatarState(lastValidState, "通信エラー(前回値)");
+    } else {
+      applyAvatarState(DISPLAY_ERROR);
+    }
     return;
   }
 
   DisplayState state =
       evaluateDisplayState(result.counts.goodCount, result.counts.mottoCount);
-  Serial.printf("PLACE=%s MOCK %u/%u: good=%lu motto=%lu -> %s\n",
-                DEVICE_PLACE_ID, (unsigned)(mockProvider.index() + 1),
-                (unsigned)MOCK_CASE_COUNT,
+  hasValidData = true;
+  lastValidState = state;
+
+  Serial.printf("PROVIDER=%s PLACE=%s: good=%lu motto=%lu -> %s\n",
+                countsProvider->name(), result.counts.placeId.c_str(),
                 (unsigned long)result.counts.goodCount,
                 (unsigned long)result.counts.mottoCount, stateColorName(state));
   applyAvatarState(state);
@@ -219,12 +299,56 @@ void setup() {
   avatar.setSpeechFont(&fonts::efontJA_12);
   avatar.setColorPalette(paletteGray);
 
+#if PHASE2_ENABLED
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(PHASE2_WIFI_SSID, PHASE2_WIFI_PASSWORD);
+  lastWifiAttemptAt = millis();
+  configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
+  applyAvatarState(DISPLAY_GRAY, "Wi-Fi 接続中…");
+  lastStatusMessage = "WIFI";
+#else
   loadCurrentCase();
+#endif
 }
 
 void loop() {
   M5.update();
 
+#if PHASE2_ENABLED
+  const uint32_t now = millis();
+  if (M5.BtnC.wasPressed()) {
+    fetchPending = true;
+    applyAvatarState(hasValidData ? lastValidState : DISPLAY_GRAY, "更新中…");
+  }
+
+  String connectionStatus;
+  const char *speech = nullptr;
+  if (WiFi.status() != WL_CONNECTED) {
+    connectionStatus = "WIFI";
+    speech = "Wi-Fi 接続待ち…";
+    if (now - lastWifiAttemptAt >= CONNECTION_RETRY_MS) {
+      lastWifiAttemptAt = now;
+      WiFi.reconnect();
+    }
+  } else if (time(nullptr) < 1704067200) {
+    connectionStatus = "CLOCK";
+    speech = "時刻同期中…";
+  }
+
+  if (connectionStatus.length()) {
+    fetchPending = true;
+    if (lastStatusMessage != connectionStatus) {
+      lastStatusMessage = connectionStatus;
+      applyAvatarState(hasValidData ? lastValidState : DISPLAY_GRAY, speech);
+    }
+  } else if (fetchPending || now - lastFetchAt >= POLL_INTERVAL_MS) {
+    lastStatusMessage = "";
+    fetchPending = false;
+    loadCurrentCase();
+    lastFetchAt = millis();
+  }
+#else
   if (M5.BtnA.wasPressed()) {
     mockProvider.previous();
     loadCurrentCase();
@@ -234,6 +358,7 @@ void loop() {
   } else if (M5.BtnC.wasPressed()) {
     loadCurrentCase();
   }
+#endif
 
   M5.delay(10);
 }
