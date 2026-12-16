@@ -1,6 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { errorMessage } from './api';
 import type { Api, Person, Place, Target, TargetType } from './types';
+
+// 内部UUIDや画像の有無は、利用者が本人を識別する根拠にしない。
+const normalize = (value: string) => value.normalize('NFKC').replace(/\s+/gu, '').toLowerCase();
+const username = (person: Person) => normalize(person.username?.trim().replace(/^@/, '') ?? '');
+export function canSelectPerson(person: Person, people: Person[]) {
+  return people.every(other => {
+    if (person.id === other.id || normalize(person.name) !== normalize(other.name)) return true;
+    const a = username(person), b = username(other);
+    const workspaceA = normalize(person.workspace_label ?? ''), workspaceB = normalize(other.workspace_label ?? '');
+    return !!((a && b && a !== b) || (workspaceA && workspaceB && workspaceA !== workspaceB));
+  });
+}
 
 export function Avatar({ person }: { person: Person }) {
   const [failed, setFailed] = useState(false);
@@ -9,7 +22,7 @@ export function Avatar({ person }: { person: Person }) {
     : Array.from(person.name)[0]}</span>;
 }
 export function PersonLabel({ person }: { person: Person }) {
-  return <><Avatar person={person} /><span className="person-label"><strong>{person.name}</strong>{person.username ? <small>@{person.username.replace(/^@/, '')}</small> : <small>識別ID：{person.id}</small>}{person.workspace_label && <small>{person.workspace_label}</small>}</span></>;
+  return <><Avatar person={person} /><span className="person-label"><strong>{person.name}</strong>{username(person) ? <small>@{person.username!.trim().replace(/^@/, '')}</small> : !person.workspace_label?.trim() ? <small>追加の識別情報はありません</small> : null}{person.workspace_label && <small>{person.workspace_label}</small>}</span></>;
 }
 
 export default function TargetPicker({ api, initialType, onSelect, onCancel, onAccessError }: {
@@ -52,17 +65,28 @@ export default function TargetPicker({ api, initialType, onSelect, onCancel, onA
   // 入力イベントで直ちに候補を無効化。古い応答が新しい検索語に混ざるのを防ぎます。
   function invalidate() { generation.current++; request.current?.abort(); setPeople([]); setPlaces([]); setActive(-1); setStatus('idle'); }
   const count = type === 'person' ? people.length : places.length;
+  const blocked = people.map(person => !canSelectPerson(person, people));
+  function moveActive(direction: 1 | -1) {
+    setActive(previous => {
+      let index = previous < 0 ? (direction === 1 ? -1 : 0) : previous;
+      for (let step = 0; step < count; step++) {
+        index = (index + direction + count) % count;
+        if (type !== 'person' || !blocked[index]) return index;
+      }
+      return -1;
+    });
+  }
   function select(index: number) {
     if (status !== 'ready') return;
-    if (type === 'person' && people[index]) onSelect({ type, person: people[index] });
+    if (type === 'person' && people[index] && !blocked[index]) onSelect({ type, person: people[index] });
     if (type === 'place' && places[index]) onSelect({ type, place: places[index] });
   }
   return <section aria-labelledby="picker-heading" className="picker screen">
-    <button className="text-button back" onClick={onCancel}><span aria-hidden="true">←</span> メモに戻る</button>
-    <header><p className="eyebrow">対象の選択</p><h1 id="picker-heading" tabIndex={-1}>誰とのこと？</h1><p className="description">候補から選んで、対象を確認します。</p></header>
+
+    <header><h1 id="picker-heading" tabIndex={-1}>対象を選ぶ</h1></header>
     <div className="segmented" aria-label="対象の種類">
-      <button aria-pressed={type === 'person'} onClick={() => { invalidate(); setType('person'); }}>人物</button>
-      <button aria-pressed={type === 'place'} onClick={() => { invalidate(); setType('place'); }}>場所</button>
+      <button aria-pressed={type === 'person'} onClick={() => { flushSync(() => { invalidate(); setType('person'); }); input.current?.focus(); }}>人物</button>
+      <button aria-pressed={type === 'place'} onClick={() => { input.current?.blur(); invalidate(); setType('place'); }}>場所</button>
     </div>
     {type === 'person' ? <>
       <label className="field-label" htmlFor="person-query">Slackの名前で検索</label>
@@ -74,25 +98,23 @@ export default function TargetPicker({ api, initialType, onSelect, onCancel, onA
             if (e.nativeEvent.isComposing || composing) return;
             if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
             if (status !== 'ready' || !count) return;
-            if (e.key === 'ArrowDown') { e.preventDefault(); setActive(n => (n + 1) % count); }
-            if (e.key === 'ArrowUp') { e.preventDefault(); setActive(n => n <= 0 ? count - 1 : n - 1); }
+            if (e.key === 'ArrowDown') { e.preventDefault(); moveActive(1); }
+            if (e.key === 'ArrowUp') { e.preventDefault(); moveActive(-1); }
             if (e.key === 'Enter' && active >= 0) { e.preventDefault(); select(active); }
           }} />
         {query && <button className="clear" aria-label="検索語を消す" onClick={() => { invalidate(); setQuery(''); input.current?.focus(); }}>×</button>}
-      </div><p className="hint">漢字1文字から検索できます。</p>
+      </div>
     </> : <p className="field-label">場所を選ぶ</p>}
     <div className="search-status" role="status" aria-live="polite">
-      {status === 'idle' && (composing ? '文字を確定すると検索します。' : '名前を入力すると候補が表示されます。')}
       {status === 'loading' && <><span className="spinner small" /> 候補を検索しています</>}
-      {status === 'ready' && count > 0 && `${count}件の候補`}
       {status === 'ready' && count === 0 && <div className="empty-state"><strong>該当する{type === 'person' ? 'メンバー' : '場所'}がいません</strong><p>{type === 'person' ? '別の漢字やSlackの表示名で検索してください。' : '場所の登録状況を担当者に確認してください。'}</p></div>}
     </div>
     {status === 'error' && <div className="error-panel" role="alert"><strong>候補を取得できませんでした</strong><p>{error}</p><p>入力したメモは残っています。</p><button className="secondary" onClick={() => setRetry(n => n + 1)}>再試行</button></div>}
-    {people.some((p, i) => people.some((other, j) => i !== j && p.name === other.name)) && <p className="hint">同じ名前の候補があります。識別情報で本人だと確認できない場合は、選ばずに担当者へ確認してください。</p>}
+    {blocked.some(Boolean) && <p className="hint" id="identity-hint">同姓同名で区別できない候補は選択できません。識別情報を担当者に確認してください。</p>}
     <div id="target-results" role="listbox" aria-label={type === 'person' ? 'Slackメンバー候補' : '場所の候補'}>
-      {status === 'ready' && (type === 'person' ? people.map((person, i) => <button type="button" role="option" aria-selected={active === i} id={`target-${i}`} key={person.id} className="candidate" onClick={() => select(i)}><PersonLabel person={person} /><span className="candidate-arrow" aria-hidden="true">→</span></button>)
+      {status === 'ready' && (type === 'person' ? people.map((person, i) => <button type="button" role="option" disabled={blocked[i]} aria-disabled={blocked[i]} aria-describedby={blocked[i] ? 'identity-hint' : undefined} aria-selected={active === i} id={`target-${i}`} key={person.id} className="candidate" onClick={() => select(i)}><PersonLabel person={person} />{blocked[i] ? <span className="candidate-state">確認が必要</span> : <span className="candidate-arrow" aria-hidden="true">→</span>}</button>)
         : places.map((place, i) => <button type="button" role="option" aria-selected={active === i} id={`target-${i}`} key={place.id} className="candidate" onClick={() => select(i)}><span className="avatar" aria-hidden="true">場</span><strong>{place.name}</strong><span className="candidate-arrow" aria-hidden="true">→</span></button>))}
     </div>
-    <p className="picker-footer">選んだだけでは投稿されません。</p>
+    <button className="text-button picker-footer" onClick={onCancel}>戻る</button>
   </section>;
 }
