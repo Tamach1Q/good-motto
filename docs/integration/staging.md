@@ -69,6 +69,14 @@ npx wrangler deploy --env staging
 
 ## 起動後の確認（秘密情報を表示しない）
 
+リポジトリルートから、認証情報不要の公開HTTPスモークチェックを実行できる。
+
+```sh
+npm run check:staging --prefix backend
+```
+
+4経路の期待ステータス・JSONエラーコード・Slack認可先を確認し、失敗時は終了コード1を返す。リダイレクトは追わず、Cookie・応答本文・認可URLの値は表示しない。ログイン開始は通常のOIDC stateを一件生成するため、繰り返し大量実行しない。HTML応答は配信の簡易確認であり、正しい画面バージョンの保証ではない。実Slackログイン・D1保存・Gemini・DMは以下の手動受入確認が別途必要。
+
 1. `/` でReact UIが配信される。
 2. ログイン前の `/api/v1/me` は401。同意前の投稿APIが拒否される。
 3. `/api/v1/auth/slack/login` はSlackのOpenID認証へ302、CallbackでCookieセッションが発行される。利用同意を保存し、再ログイン・ログアウトまで確認する。
