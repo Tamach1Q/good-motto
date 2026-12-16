@@ -17,7 +17,7 @@
 //   SLACK_BOT_TOKEN        Bot Token（live では必須。dry-run でも設定されていれば auth.test で疎通確認する）
 //   DIGEST_MODE            dry-run（既定）| live-test | live
 //   DIGEST_ONLY_PERSON_IDS live-test で送ってよい people.id（1人だけ）。明示同意したテスト受信者だけを書く
-//   DIGEST_APPROVED_DIGEST live-test で送信する確認済み要約のJSON（プレビューから出力。本文を含むためGitに残さない）
+//   DIGEST_APPROVED_DIGEST live-test で送信する確認済み要約のJSON（Worker Secret として非表示入力で一時登録し、終了時に削除する。--var や Git には置かない）
 //   DIGEST_WEEK            対象週を明示する（'YYYY-MM-DD' の月曜日）。手動の検証・再実行のときだけ一時的に設定し、終わったら消す
 //
 // 誤設定（不明なモード・空や複数や不正な許可リスト・不正な週・未承認/改変要約）のときは、DB・Gemini・Slack に触れずに終了する。
@@ -32,12 +32,16 @@ function parseApprovedDigest(raw) {
   let parsed;
   try { parsed = JSON.parse(raw); } catch { return null; }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  const { person_id: personId, week, good, motto, sha256 } = parsed;
+  const { person_id: personId, week, good, motto, source_sha256: sourceSha256, sha256 } = parsed;
   if (typeof personId !== 'string' || !PERSON_ID.test(personId)) return null;
   if (typeof week !== 'string' || !weekFromKey(week)) return null;
   if (typeof good !== 'string' || typeof motto !== 'string') return null;
+  if (typeof sourceSha256 !== 'string' || !SHA256_HEX.test(sourceSha256)) return null;
   if (typeof sha256 !== 'string' || !SHA256_HEX.test(sha256)) return null;
-  return { personId, weekKey: week, summary: { good, motto }, sha256: sha256.toLowerCase() };
+  return {
+    personId, weekKey: week, summary: { good, motto },
+    sourceSha256: sourceSha256.toLowerCase(), sha256: sha256.toLowerCase(),
+  };
 }
 
 /** 設定を検証し、足りなければ理由を返す（値そのものはログに出さない）。 */
@@ -111,6 +115,7 @@ export function createScheduledWeeklyDigest({ createRepository, createGemini, fe
         personId: config.approved.personId,
         weekKey: config.approved.weekKey,
         summary: config.approved.summary,
+        sourceSha256: config.approved.sourceSha256,
       });
       if (config.approved.weekKey !== effectiveWeekKey || expectedHash !== config.approved.sha256) {
         log.error('[weekly-digest] skipped: approved_digest_mismatch');

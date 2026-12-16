@@ -34,9 +34,12 @@ test('#20 preview reads the chosen week from D1 and never writes or sends', asyn
   assert.match(tanaka.preview, /Good: /);
   assert.equal(tanaka.approval.person_id, TANAKA);
   assert.equal(tanaka.approval.week, '2026-10-26');
+  assert.match(tanaka.approval.source_sha256, /^[0-9a-f]{64}$/);
   assert.equal(
     tanaka.approval.sha256,
-    await digestApprovalHash({ personId: TANAKA, weekKey: '2026-10-26', summary: tanaka.approval }),
+    await digestApprovalHash({
+      personId: TANAKA, weekKey: '2026-10-26', summary: tanaka.approval, sourceSha256: tanaka.approval.source_sha256,
+    }),
   );
 });
 

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createRepository } from '../src/data/repository.mjs';
 import { createGemini } from '../src/ai/gemini.mjs';
 import { createScheduledWeeklyDigest } from '../src/jobs/scheduled.js';
-import { digestApprovalHash, targetWeek } from '../src/jobs/weeklyDigest.js';
+import { digestApprovalHash, digestSourceFingerprint, targetWeek } from '../src/jobs/weeklyDigest.js';
 import { createD1, addPost, AO, MIDORI, SORA } from './helpers/d1.mjs';
 import { NOW, SAFE_SUMMARY, geminiResponse } from './helpers/integration.mjs';
 
@@ -52,8 +52,17 @@ test('scheduled() wired to real D1 repo and Gemini module: dry-run, live-test on
   assert.equal(await repo.getDelivery(SORA, dry.week), null);
 
   const weekKey = dry.week;
-  const sha256 = await digestApprovalHash({ personId: SORA, weekKey, summary: { good: SAFE_SUMMARY.good, motto: '' } });
-  const approvedDigest = JSON.stringify({ person_id: SORA, week: weekKey, good: SAFE_SUMMARY.good, motto: '', sha256 });
+  const personPosts = await repo.listPersonPosts({ from: targetWeek(NOW).from, to: targetWeek(NOW).to });
+  const recipient = await repo.getRecipient(SORA);
+  const sourceSha256 = await digestSourceFingerprint({
+    personId: SORA,
+    weekKey,
+    sides: ['good'],
+    postsBySide: { good: personPosts.filter(p => p.target_id === SORA && p.sentiment === 'good') },
+    recipient,
+  });
+  const sha256 = await digestApprovalHash({ personId: SORA, weekKey, summary: { good: SAFE_SUMMARY.good, motto: '' }, sourceSha256 });
+  const approvedDigest = JSON.stringify({ person_id: SORA, week: weekKey, good: SAFE_SUMMARY.good, motto: '', source_sha256: sourceSha256, sha256 });
   const live = await run({ DIGEST_MODE: 'live-test', DIGEST_ONLY_PERSON_IDS: SORA, DIGEST_APPROVED_DIGEST: approvedDigest });
   assert.deepEqual(live.counts, { sent: 1 });
   assert.equal((await repo.getDelivery(SORA, live.week)).status, 'sent');

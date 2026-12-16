@@ -6,7 +6,8 @@ Issue #20。[週次ブリーフの設計](weekly-digest.md) と [Staging接続�
 
 - 実送信は既定で無効です。Staging の `wrangler.jsonc` は `DIGEST_MODE=dry-run` で、通常の `wrangler deploy --env staging` をすれば dry-run に戻ります。
 - 実送信テストは、**明示的に同意した1人**だけを許可リスト（`DIGEST_ONLY_PERSON_IDS`）で指定します。
-- 要約本文・投稿・氏名・Slack ID・トークンを、Issue・PR・チャット・Worker のログに書きません。本文を見るのは担当者の手元の端末だけです。
+- 要約本文・投稿・氏名・Slack ID・トークンを、Issue・PR・チャット・Worker のログ・コマンドライン引数（`--var`）・シェル履歴・`wrangler.jsonc` に書きません。本文を見るのは担当者の手元の端末だけです。
+- `DIGEST_APPROVED_DIGEST`（承認済み要約）は平文の環境変数（`--var`）に置かず、非表示入力の Worker Secret（`wrangler secret put`）で一時登録し、終了・停止時に必ず `wrangler secret delete` で削除します。
 - 投稿は架空の文章だけを使います（実在の出来事・人物を書かない）。
 - 匿名性のガードは保証ではありません。初期実験では、送る前に人が本文を確認します（[#21](weekly-digest.md#good--motto-別のしきい値21)）。
 
@@ -74,24 +75,34 @@ npx wrangler deploy --env staging
 
 1. **auth.test**：Bot Token を `npx wrangler secret put SLACK_BOT_TOKEN --env staging` で登録し、3. の dry-run を実行します。
    期待するログ: `slack auth.test ok is_bot=true team_match=true`
-2. **架空文の dry-run**：テスト受信者宛てに、架空の文章を Good・Motto とも別々の3人以上から投稿します。2. のプレビュー（`--show`）で `dry_run` になること、本文に問題がないことを人が確認し、手元の端末に表示された `[DIGEST_APPROVED_DIGEST]` の JSON を控えます（Issue・PR・チャット・ログには貼らない）。
-3. **1人だけに live-test**（1回だけ、確認済みの要約を固定して送信）：
+2. **架空文の dry-run**：テスト受信者宛てに、架空の文章を Good・Motto とも別々の3人以上から投稿します。2. のプレビュー（`--show`）で `dry_run` になること、本文に問題がないことを人が確認し、手元の端末に表示された `DIGEST_APPROVED_DIGEST` の JSON を控えます（Issue・PR・チャット・ログ・コマンド履歴には残さない）。
+3. **1人だけに live-test**（1回だけ、確認済みの要約を Worker Secret で固定して送信）：
+
+   まず、承認済み要約を非表示入力の Worker Secret として一時登録します（`--var` やコマンド引数には書かない）：
+
+   ```sh
+   npx wrangler secret put DIGEST_APPROVED_DIGEST --env staging
+   # プロンプトにプレビューで確認した JSON を貼り付ける（端末に表示・履歴に残らない）
+   ```
+
+   続いて、1人だけを指定して実行します：
 
    ```sh
    npx wrangler deploy --env staging --var DIGEST_MODE:live-test --var DIGEST_ONLY_PERSON_IDS:<テスト受信者のpeople.id> \
-     --var DIGEST_WEEK:2026-11-30 --var DIGEST_APPROVED_DIGEST:'<プレビューで控えたJSON>' --triggers "*/5 * * * *"
+     --var DIGEST_WEEK:2026-11-30 --triggers "*/5 * * * *"
    npx wrangler tail --env staging      # 期待: mode=live-test {"counts":{"sent":1}}
    ```
 
    テスト受信者に DM が1通届いたことを確認します。
 4. **同じ週の再実行で二重送信しない**：次の5分後の実行で `{"counts":{"skipped:already_sent":1}}` になり、DM が増えていないことを確認します。
-5. **dry-run に戻す**（必須）：
+5. **dry-run に戻し、承認済み要約 Secret を削除する**（必須 — Secret は通常の deploy だけでは消えません）：
 
    ```sh
    npx wrangler deploy --env staging
+   npx wrangler secret delete DIGEST_APPROVED_DIGEST --env staging
    ```
 
-   `tail` で `mode=dry-run` に戻ったことを確認します。
+   `tail` で `mode=dry-run` に戻ったことと、`wrangler secret list --env staging` で `DIGEST_APPROVED_DIGEST` が削除されたことを確認します。
 6. 結果を [8.](#8-受入結果の記録) の形式で記録します。
 
 ## 5. 停止手順
@@ -100,7 +111,7 @@ npx wrangler deploy --env staging
 
 | 方法 | コマンド | 効果 |
 |---|---|---|
-| dry-run に戻す | `npx wrangler deploy --env staging` | 以後の実行は送信しない（`wrangler.jsonc` の値に戻る） |
+| dry-run に戻し承認Secretを削除 | `npx wrangler deploy --env staging && npx wrangler secret delete DIGEST_APPROVED_DIGEST --env staging` | 以後の実行は送信せず、本文入りSecretも残さない |
 | Bot Token を外す | `npx wrangler secret delete SLACK_BOT_TOKEN --env staging` | live 系は `missing_config` で何もしない |
 | Cron を止める | Cloudflare ダッシュボードの Worker → Settings → Triggers で Cron を削除 | 週次処理そのものが動かない |
 

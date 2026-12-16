@@ -157,13 +157,35 @@ function recipientProblem(recipient, allowedTeamId) {
 }
 
 /**
- * 承認済みの要約（受信者・対象週・本文）を結び付ける SHA-256 ハッシュを返す。
- * プレビューで確認した本文から1文字でも変わっていれば不一致になる。
+ * 承認時の対象投稿集合・受信者状態の決定的な SHA-256 fingerprint を返す。
+ * 承認後に元投稿の削除・変更・追加や受信者状態の変化があれば値が変わり、古い要約の送信を防げる。
+ * （取り違え・変更検知であり、運営担当者の認証を代替するものではない）
  */
-export async function digestApprovalHash({ personId, weekKey, summary }) {
+export async function digestSourceFingerprint({ personId, weekKey, sides, postsBySide, recipient }) {
+  const canonicalPosts = sides.map(side => [
+    side,
+    [...(postsBySide[side] || [])]
+      .map(p => [p.id ?? '', p.sentiment ?? '', p.author_person_id ?? '', p.text ?? '', p.created_at ?? ''])
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[3] < b[3] ? -1 : a[3] > b[3] ? 1 : 0)),
+  ]);
+  const recipientState = recipient ? {
+    team: recipient.slack_team_id ?? '',
+    user: recipient.slack_user_id ?? '',
+    opt_in: optedIn(recipient),
+  } : null;
+  const data = new TextEncoder().encode(JSON.stringify({ personId, weekKey, sides, posts: canonicalPosts, recipient: recipientState }));
+  const buf = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * 承認済みの要約（受信者・対象週・本文・元投稿集合fingerprint）を結び付ける SHA-256 ハッシュを返す。
+ * プレビューで確認した本文や元投稿から変わっていれば不一致になる。
+ */
+export async function digestApprovalHash({ personId, weekKey, summary, sourceSha256 }) {
   const good = typeof summary?.good === 'string' ? summary.good : '';
   const motto = typeof summary?.motto === 'string' ? summary.motto : '';
-  const data = new TextEncoder().encode(JSON.stringify([personId, weekKey, good, motto]));
+  const data = new TextEncoder().encode(JSON.stringify([personId, weekKey, good, motto, sourceSha256 ?? '']));
   const buf = await crypto.subtle.digest('SHA-256', data);
   return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
 }
@@ -188,7 +210,7 @@ async function releaseClaim(repo, personId, weekKey, reason, log) {
  * @param {boolean} [deps.dryRun=true] 送信も送信履歴の記録もしない
  * @param {string[]} [deps.only]   対象人物IDを限定（テスト送信用）
  * @param {string} [deps.weekKey]  対象週を明示する（'YYYY-MM-DD' の月曜日）。省略時は now の前週。終わっていない週は指定できない
- * @param {object} [deps.approved] プレビューで確認・固定した要約 { personId, weekKey, summary: { good, motto }, sha256 }
+ * @param {object} [deps.approved] プレビューで確認・固定した要約 { personId, weekKey, summary: { good, motto }, sourceSha256, sha256 }
  */
 export async function runWeeklyDigest({
   repo, summarize, deliver, allowedTeamId, now = new Date(), dryRun = true, only, weekKey, approved, minAuthors = MIN_DISTINCT_AUTHORS, log = console,
@@ -232,10 +254,19 @@ export async function runWeeklyDigest({
       continue;
     }
 
+    const sourceSha256 = await digestSourceFingerprint({ personId, weekKey: week.key, sides, postsBySide, recipient });
     let summary;
     if (approved) {
-      const hash = await digestApprovalHash({ personId, weekKey: week.key, summary: approved.summary });
-      if (approved.personId !== personId || approved.weekKey !== week.key || hash !== approved.sha256) {
+      if (approved.personId !== personId || approved.weekKey !== week.key) {
+        record(personId, 'held', { reason: 'approved_summary_mismatch', ...detail });
+        continue;
+      }
+      if (approved.sourceSha256 !== sourceSha256) {
+        record(personId, 'held', { reason: 'approved_source_changed', ...detail });
+        continue;
+      }
+      const hash = await digestApprovalHash({ personId, weekKey: week.key, summary: approved.summary, sourceSha256 });
+      if (hash !== approved.sha256) {
         record(personId, 'held', { reason: 'approved_summary_mismatch', ...detail });
         continue;
       }
@@ -258,7 +289,7 @@ export async function runWeeklyDigest({
     const approvedSummary = Object.fromEntries(sides.map(side => [side, summary[side].trim()]));
     const payload = digestPayload(approvedSummary, week);
 
-    if (dryRun) { record(personId, 'dry_run', { ...detail, preview: payload.text, summary: approvedSummary }); continue; }
+    if (dryRun) { record(personId, 'dry_run', { ...detail, preview: payload.text, summary: approvedSummary, source_sha256: sourceSha256 }); continue; }
 
     // 送信前に「送信中」を確保し、並行実行・再実行での二重送信を防ぐ。
     // allowedTeamId を渡すので、対応した repo は同意・チームを claim の DB 条件にも含められる。

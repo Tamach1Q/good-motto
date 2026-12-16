@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createScheduledWeeklyDigest, checkDigestConfig } from '../src/jobs/scheduled.js';
 import { createMemoryRepo, mockPosts, mockSummarize, mockPeople, MOCK_TEAM_ID } from '../src/jobs/mock.js';
-import { digestApprovalHash, targetWeek } from '../src/jobs/weeklyDigest.js';
+import { digestApprovalHash, digestSourceFingerprint, targetWeek } from '../src/jobs/weeklyDigest.js';
 
 const NOW = Date.parse('2026-11-02T00:00:00Z'); // 月曜 09:00 JST（cron 0 0 * * 1）
 const [TANAKA, , SUZUKI, , ITO] = mockPeople.map(p => p.id);
@@ -51,7 +51,7 @@ test('config check: dry-run is default, live modes need token, live-test needs e
   assert.equal(checkDigestConfig({
     ...baseEnv, DIGEST_MODE: 'live-test', SLACK_BOT_TOKEN: 'x',
     DIGEST_ONLY_PERSON_IDS: ` ${A} , ${B} `,
-    DIGEST_APPROVED_DIGEST: JSON.stringify({ person_id: A, week: '2026-10-26', good: 'g', motto: 'm', sha256: '0'.repeat(64) }),
+    DIGEST_APPROVED_DIGEST: JSON.stringify({ person_id: A, week: '2026-10-26', good: 'g', motto: 'm', source_sha256: '0'.repeat(64), sha256: '0'.repeat(64) }),
   }).error, 'invalid_digest_only_person_ids');
 });
 
@@ -118,8 +118,12 @@ test('an unexpected DB error aborts the run without throwing out of scheduled()'
 // ---- Issue #20: 対象限定送信・誤設定・対象週の明示 ----
 
 async function makeApprovedDigest(personId, weekKey = '2026-10-26', { good = '確認済みの良い点です。', motto = '' } = {}) {
-  const sha256 = await digestApprovalHash({ personId, weekKey, summary: { good, motto } });
-  return JSON.stringify({ person_id: personId, week: weekKey, good, motto, sha256 });
+  const posts = mockPosts(targetWeek(new Date(NOW)))
+    .filter(p => p.target_type === 'person' && p.target_id === personId && p.author_person_id !== personId && p.sentiment === 'good');
+  const recipient = mockPeople.find(p => p.id === personId);
+  const sourceSha256 = await digestSourceFingerprint({ personId, weekKey, sides: ['good'], postsBySide: { good: posts }, recipient });
+  const sha256 = await digestApprovalHash({ personId, weekKey, summary: { good, motto }, sourceSha256 });
+  return JSON.stringify({ person_id: personId, week: weekKey, good, motto, source_sha256: sourceSha256, sha256 });
 }
 
 const liveTest = async (ids, { weekKey = '2026-10-26', approvedDigest } = {}) => ({
@@ -209,4 +213,17 @@ test('#20 DIGEST_WEEK for an unfinished week is refused', async () => {
   const h = harness();
   assert.deepEqual(await h.run({ ...await liveTest(TANAKA, { weekKey: '2026-11-02' }), DIGEST_WEEK: '2026-11-02' }), { skipped: 'digest_week_not_finished' });
   assert.equal(h.calls.length, 0);
+});
+
+test('#20 live-test holds without sending if a source post is deleted after approval (even if >=3 authors remain)', async () => {
+  const h = harness();
+  const approvedDigest = await makeApprovedDigest(TANAKA, '2026-10-26');
+  const origList = h.repo.listPersonPosts.bind(h.repo);
+  // 承認後に元投稿の1件を変更しても、3人以上の閾値を満たしたまま再承認なしでは送信しない
+  h.repo.listPersonPosts = async range => (await origList(range)).map((p, idx) =>
+    idx === 0 ? { ...p, text: '承認後に変更された投稿内容' } : p);
+  const report = await h.run(await liveTest(TANAKA, { approvedDigest }));
+  assert.deepEqual(report.counts, { 'held:approved_source_changed': 1 });
+  assert.equal(h.sent().length, 0);
+  assert.equal(h.geminiArgs.length, 0);
 });

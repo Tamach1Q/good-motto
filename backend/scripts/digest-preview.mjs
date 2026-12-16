@@ -65,8 +65,9 @@ export async function previewDigest({ query, allowedTeamId, summarize, weekKey, 
     if (r.status === 'dry_run' && r.summary) {
       const good = r.summary.good || '';
       const motto = r.summary.motto || '';
-      const sha256 = await digestApprovalHash({ personId: r.person_id, weekKey: report.week, summary: { good, motto } });
-      r.approval = { person_id: r.person_id, week: report.week, good, motto, sha256 };
+      const source_sha256 = r.source_sha256;
+      const sha256 = await digestApprovalHash({ personId: r.person_id, weekKey: report.week, summary: { good, motto }, sourceSha256: source_sha256 });
+      r.approval = { person_id: r.person_id, week: report.week, good, motto, source_sha256, sha256 };
     }
   }
   return { ...report, deliveries: deliveryRows };
@@ -133,7 +134,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(`- ${r.person_id}: ${r.status}${r.reason ? `:${r.reason}` : ''}${authors}${r.omitted ? ` 非表示:${r.omitted.join(',')}` : ''}`);
     if (args.show && r.preview) {
       console.log(r.preview.replace(/^/gm, '    '));
-      if (r.approval) console.log(`    [DIGEST_APPROVED_DIGEST] ${JSON.stringify(r.approval)}`);
+      if (r.approval) {
+        console.log(`    [DIGEST_APPROVED_DIGEST (wrangler secret put で非表示登録し、終了後に secret delete で削除)] ${JSON.stringify(r.approval)}`);
+      }
     }
   }
   const pending = report.deliveries.filter(d => d.status !== 'sent');
