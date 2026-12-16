@@ -1,167 +1,87 @@
-# GOOD / MOTTO Core2 — Issue #1
+# GOOD / MOTTO Core2 — スタックチャン統合版
 
-GitHub Issue [#1「場所別Good/Motto件数を取得し、割合から画面色を表示する」](https://github.com/Tamach1Q/good-motto/issues/1) のPhase 1（オフライン・モック版）です。
+Issue #1 / #25 / #30。#18 の HTTPS 取得処理と #33 の表情・吹き出し案を統合。
+M5Stack Core2 に設置場所の直近7日間の Good/Motto の傾向を表示する。
+API契約は変更しない。既定はオフラインモックであり、実接続はローカル設定で明示的に有効にする。
 
-既定のモックモードではWi-Fi、API、データベース、Macコントローラーを使いません。固定JSONを使って色判定とUIを確認できます。実API接続の設定は末尾の「Phase 2 の試し方」を参照してください。
+## 表示
 
-## 現在できること
-
-- 5種類のモックJSONをA/Bボタンで切り替える
-- API契約のJSONをArduinoJsonで解析する
-- GOOD率をCore2側で計算する
-- Issue #1の閾値どおりに背景色と顔を変える
-- 320×240画面をオフスクリーン描画し、ちらつきを抑える
-- 投稿の生件数を画面には表示しない
-
-## 色の判定ルール
-
-`total = good_count + motto_count` とします。
-
-| 条件 | 表示色 |
+| 条件 | 色・表情 |
 | --- | --- |
-| `total < 5` | グレー |
-| GOOD率 `>= 65%` | 緑 |
-| GOOD率 `>= 40%` | 黄 |
-| GOOD率 `< 40%` | 赤 |
+| 合計5件未満 | グレー・Sleepy |
+| Good率65%以上 | 緑・Happy |
+| Good率40%以上65%未満 | 黄・Doubt |
+| Good率40%未満 | 赤・Sad |
 
-0件のときは割り算を行わず、グレー表示になります。
+画面下部に取得元・鮮度（MOCK / LIVE / STALE / NO LIVE DATA / MOCK ERROR）と場所IDを常時表示。
+STALE は前回成功時の色・表情と「前回の結果だよ」、初回失敗は中立色・NO LIVE DATA を表示する。
+通信失敗時に架空データへフォールバックしない。生件数・投稿者・投稿本文を画面やシリアルログに出さない。
+描画は M5Stack-Avatar v0.10.0 の Face/DrawContext を同期的に呼び出す方式。別タスクによる再描画競合を避けるため、
+自動瞬き・呼吸アニメーションは今回の範囲外。
 
-## モックケース
+## ビルド・実機操作
 
-| ケース | GOOD | MOTTO | 期待する色 |
-| --- | ---: | ---: | --- |
-| 1 | 8 | 12 | 黄 |
-| 2 | 13 | 7 | 緑 |
-| 3 | 7 | 13 | 赤 |
-| 4 | 2 | 1 | グレー |
-| 5 | 0 | 0 | グレー |
-
-画面には割合のみを表示します。確認用の生件数はシリアルモニターだけに出力されます。
-
-## 自動テスト
-
-色判定はArduino非依存の`mood_logic.h`へ分離しています。Macのターミナルで次を実行すると、Issue指定の5ケースと境界値を確認できます。
+PlatformIO Core を使用する（Arduino C++ / M5Unified / ArduinoJson / M5Stack-Avatar）。
+固定バージョンは `platformio.ini` を参照。Arduino IDEを使う場合も同じライブラリをインストールし、
+Core2、PSRAM有効を選択する。
 
 ```sh
-./m5stack/tests/run_tests.sh
+pio run -d m5stack
+pio run -d m5stack -t upload
+pio device monitor -d m5stack
 ```
 
-テスト対象:
+初回はローカルの `phase2_config.h` がない状態で書き込み、モックを確認する。
 
-- Issue指定: 8/12、13/7、7/13、2/1、0/0
-- 合計件数: 4件、5件
-- GOOD率: 39%、40%、64%、65%
-- 0件時のゼロ除算回避
+| ボタン | モック | HTTPS |
+| --- | --- | --- |
+| A | 前のケース | 操作なし |
+| B | 次のケース | 操作なし |
+| C | 再読込 | 即時再取得 |
 
-判定は浮動小数点ではなく整数の交差乗算を使用します。
+モック5ケース: 8/12 黄 → 13/7 緑 → 7/13 赤 → 2/1 グレー → 0/0 グレー。
+起動時はケース1。Bで順に進む。Aで戻る。
 
-```cpp
-good_count * 100 >= total * 65
-good_count * 100 >= total * 40
+## 実API（Phase 2）
+
+1. `m5stack/phase2_config.h.example` を同じ場所の `phase2_config.h` にコピー。
+2. Wi-Fi SSID/パスワード、Staging HTTPSオリジン（末尾スラッシュなし）、デバイスキー、場所ID、信頼できるルートCA PEM を設定。
+3. `git check-ignore m5stack/phase2_config.h` で管理対象外であることを確認する。秘密値を共有ログに貼らない。
+4. 再ビルド・書き込み。起動時および取得完了から5分ごとに `GET /api/v1/places/{id}/counts` を取得。Cで即時更新。
+5. NTP同期後にTLS証明書を検証し、Bearerキーを送る。リダイレクトは追跡しない。証明書検証を無効にしない。
+
+Staging: https://good-motto-staging.tamach1q.workers.dev
+設定不足・HTTPエラー・不正JSON・Wi-Fi切断時の表示を確認し、復帰後に LIVE に戻ることを検証する。
+モックに戻すには、ローカル設定ファイルを安全な場所に退避して再ビルドする（共有リポジトリへは入れない）。
+
+## テスト
+
+```sh
+bash m5stack/tests/run_tests.sh
+pio run -d m5stack
 ```
 
-### 2026-11-11の確認結果
+ホストテストは色の境界値と、初回失敗・正常取得・STALE・復帰・モック失敗・ゼロ件と未取得の区別を検証する。
+CIにはモックと、秘密値のない設定例を使ったHTTPS分岐のコンパイルを追加。
+CIでは実機の接続や描画、実APIの認証は検証できない。
 
-- Arduino CLIによるCore2向けコンパイル: 成功
-- ホスト上の色判定テスト: 11件すべて成功
-- 新コードのCore2への書き込み: 未完了
-- A/B/C操作と5ケースの実機画面: 未確認
+## 実機受入（この統合版では未確認）
 
-実機書き込みはmacOSのCH9102 USBシリアルドライバーで`termios.error: (22, 'Invalid argument')`が発生しているため、ドライバーを再設定してから確認します。実機確認前に完了済みとは扱いません。
+- [ ] 5ケースの表情・色・吹き出し・MOCK表示が判定どおり
+- [ ] 文字の切れ・ステータス帯との重なり・A/B/C操作を確認
+- [ ] Core2で起動・実HTTPS認証・5分更新・C再取得
+- [ ] 初回失敗の NO LIVE DATA、取得後の STALE、Wi-Fi復帰後の LIVE
+- [ ] 無効な証明書・401・503・不正JSONで新しい値として表示しない
+- [ ] 架空の投稿のみで #25 の実サービス統合確認を記録
 
-## ファイル
+## ファイル構成
 
-```text
-m5stack/
-├── m5stack.ino         # Core2ファームウェア
-├── mood_logic.h        # Arduino非依存の色判定
-├── tests/
-│   ├── run_tests.sh    # Mac用テスト実行スクリプト
-│   └── test_mood_logic.cpp
-├── README.md           # セットアップと操作方法
-└── AI_HANDOFF.md       # 開発者・AI向けの引き継ぎ情報
-```
+- `m5stack.ino`: 初期化、ポーリング・再接続、ボタン操作
+- `counts_provider.h/.cpp`: #18 由来のJSON検証、モック・HTTPS取得
+- `mood_logic.h`: 従来の閾値判定
+- `presentation_logic.h`: 表示状態・前回成功値の保持
+- `avatar_view.h/.cpp`: #33 由来の表情・背景・吹き出しと状態表示
+- `platformio.ini`: ビルド構成
+- `tests/`: Arduino非依存テスト
 
-旧Mac用`controller.html`は、Phase 1のデータ取得方式と異なるため削除しました。
-
-## 必要な環境
-
-- M5Stack Core2
-- Arduino IDE 2.x
-- M5Stack ESP32ボードパッケージ 2.1.4
-- M5Unified 0.2.17
-- ArduinoJson 7.4.3
-
-Arduino IDEのライブラリマネージャーで`M5Unified`と`ArduinoJson`をインストールしてください。
-
-## Arduino IDEから書き込む
-
-1. Arduino IDEで`m5stack.ino`を開きます。
-2. 「ツール」→「ボード」で`M5Stack-Core2`を選びます。
-3. PSRAMを`Enabled`にします。
-4. USB接続したCore2のポートを選びます。
-5. 「検証」でコンパイルします。
-6. 「書き込み」を押します。
-7. 必要ならシリアルモニターを`115200 baud`で開きます。
-
-Wi-FiのSSID、パスワード、APIトークンを入力する場所はありません。Phase 1は完全にオフラインで動きます。
-
-## 実機での操作
-
-Core2下部のタッチボタンを使います。
-
-| ボタン | 動作 |
-| --- | --- |
-| A（左） | 前のモックケース |
-| B（中央） | 次のモックケース |
-| C（右） | 現在のケースを再読込 |
-
-起動直後はケース1の黄色です。Bを押すたびに、緑→赤→グレー→グレー→黄色の順で切り替われば正常です。
-
-## Phase 2で追加するもの
-
-Phase 2では`MockCountsProvider`をHTTPS版のProviderへ差し替え、次を追加します。
-
-- `GET /api/v1/places/{id}/counts`
-- 5分ごとの取得
-- 読み取り専用Bearerトークン
-- TLS証明書検証
-- 通信失敗・古いデータの表示
-- Wi-Fi再接続
-
-モック版とAPI版で同じ`PlaceCounts`、JSON解析、色判定、UIを使う設計です。
-
-Phase 2を始める際に必要なのは、ステージングAPIのHTTPSベースURL、`place_id`、読み取り専用デバイストークン、TLS証明書の扱いです。トークンはGitへコミットしないでください。
-
-ステージングのベースURLは`https://good-motto-staging.tamach1q.workers.dev`です。2026-11-11時点では仮Workerで、件数APIは未公開です。
-
-## トラブルシューティング
-
-### `M5Unified.h`が見つからない
-
-Arduino IDEのライブラリマネージャーから`M5Unified`をインストールし、IDEを再起動してください。旧`M5Core2`ライブラリではなく`M5Unified`を使います。
-
-### `ArduinoJson.h`が見つからない
-
-ライブラリマネージャーから`ArduinoJson` 7系をインストールしてください。
-
-### `SCREEN BUFFER ERROR`と表示される
-
-Arduino IDEのPSRAM設定を`Enabled`にして、もう一度書き込んでください。
-
-### A/B/Cを押しても変わらない
-
-- 画面下端の左・中央・右のタッチ領域を押す
-- ボード設定が`M5Stack-Core2`か確認する
-- Core2を再起動する
-
-### 画面がちらつく
-
-本コードは`M5Canvas`へ一度描いてから一括転送します。別の描画処理を追加する場合も、LCDへ直接何度も描かずCanvas内に描いてください。
-
-## Phase 2 の試し方
-
-- そのまま書き込むと従来のオフラインモックが動きます。
-- 実APIを試すときは `phase2_config.h.example` を同じフォルダに `phase2_config.h` としてコピーし、Wi-Fi、StagingのHTTPSオリジン（末尾スラッシュなし）、端末キー、場所ID、接続先の信頼できるルートCAのPEMを設定します。設定ファイルはGitの管理対象外です。
-- 起動時と取得完了から5分ごとに件数を取得します。Cで即時更新します。TLS証明書の検証に必要な時刻をNTPで同期するため、ネットワークからNTPへ到達できる必要があります。
-- 初回取得前の失敗では `NO LIVE DATA`、取得後の失敗では前回の色と `STALE` を表示します。Wi-Fiを切って表示を確認し、復帰後に `LIVE` に戻ることを確認してください。
+複数場所の注目スポット判定は #33 から取り込まない。設置場所ごとの表示に限定する。
