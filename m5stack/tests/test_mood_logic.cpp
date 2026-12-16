@@ -2,6 +2,8 @@
 #include <stdio.h>
 
 #include "../mood_logic.h"
+#include "../presentation_logic.h"
+#include <string.h>
 
 struct TestCase {
   const char *name;
@@ -53,6 +55,42 @@ int main() {
     if (!passed) ++failures;
   }
 
-  printf("%zu tests, %d failures\n", caseCount, failures);
+  size_t viewTests = 0;
+  auto expectView = [&](const char *name, bool live, const MoodSnapshot &snapshot,
+                        DataStatus status, DisplayState mood, const char *label) {
+    const AvatarState view = avatarState(live, snapshot);
+    const bool passed = view.status == status && view.mood == mood &&
+                        strcmp(dataStatusLabel(view.status), label) == 0;
+    printf("%s: %s\n", passed ? "PASS" : "FAIL", name);
+    ++viewTests;
+    if (!passed) ++failures;
+  };
+  MoodSnapshot snapshot;
+  expectView("live boot: no data", true, snapshot, DataStatus::NoLiveData,
+             DISPLAY_ERROR, "NO LIVE DATA");
+  expectView("mock boot: no data", false, snapshot, DataStatus::MockError,
+             DISPLAY_ERROR, "MOCK ERROR");
+  snapshot.fail();
+  expectView("first live fetch failed", true, snapshot, DataStatus::NoLiveData,
+             DISPLAY_ERROR, "NO LIVE DATA");
+  snapshot.accept(13, 7);
+  expectView("live green", true, snapshot, DataStatus::Live, DISPLAY_GREEN, "LIVE");
+  expectView("mock green", false, snapshot, DataStatus::Mock, DISPLAY_GREEN, "MOCK");
+  snapshot.fail();
+  expectView("live loss retains last green", true, snapshot, DataStatus::Stale,
+             DISPLAY_GREEN, "STALE");
+  expectView("mock failure does not present a mood", false, snapshot,
+             DataStatus::MockError, DISPLAY_ERROR, "MOCK ERROR");
+  snapshot.accept(7, 13);
+  expectView("live recovery replaces old value", true, snapshot, DataStatus::Live,
+             DISPLAY_RED, "LIVE");
+  snapshot.accept(0, 0);
+  expectView("valid zero counts are live, not unavailable", true, snapshot,
+             DataStatus::Live, DISPLAY_GRAY, "LIVE");
+  snapshot.fail();
+  expectView("stale gray remains distinct from no data", true, snapshot,
+             DataStatus::Stale, DISPLAY_GRAY, "STALE");
+
+  printf("%zu tests, %d failures\n", caseCount + viewTests, failures);
   return failures == 0 ? 0 : 1;
 }
