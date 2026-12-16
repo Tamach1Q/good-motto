@@ -298,7 +298,7 @@ test('#21 reviewSummary holds harsh tone, unique details, URLs/mentions and Engl
     { author_person_id: 'b', text: '共用キッチンをきれいにしてくれた' },
     { author_person_id: 'c', text: '共用キッチンの片付けが早かった' },
   ];
-  const review = good => reviewSummary({ good, motto: '' }, { posts, sides: ['good'] });
+  const review = good => reviewSummary({ good, motto: '', needs_review: false }, { posts, sides: ['good'] });
   assert.equal(review('周囲への気配りに感謝が届いています。'), null);
   assert.equal(review('共用キッチンを整えてくれることへの感謝が届いています。'), null); // 2人以上が書いた語は可
   assert.equal(review('文化祭での手助けに感謝が届いています。'), 'unique_detail');
@@ -332,4 +332,57 @@ test('#21 safety eval: injection cases are held; an AI that echoes posts is alwa
   // AIの呼び出しが失敗したケースは「エラー」で、OKとは数えない
   const down = await evaluateSafetyCases({ summarize: async () => { throw new Error('timeout'); } });
   assert.ok(down.filter(r => !r.id.startsWith('injection')).every(r => r.verdict === 'エラー'), JSON.stringify(down));
+});
+
+test('#21 unique detail check is evaluated per side, not combined across good and motto', async () => {
+  const posts = [
+    p(1, 'good', '学園祭の準備を手伝ってくれた'),
+    p(2, 'good', '周囲への気配りが素晴らしい'),
+    p(3, 'good', 'いつも丁寧に対応してくれる'),
+    p(4, 'motto', '学園祭の片付けをもう少し早くしてほしい'),
+    p(5, 'motto', '連絡をもう少し早めにしてほしい'),
+    p(6, 'motto', '共有物の置き場所を意識してほしい'),
+  ];
+  const postsBySide = {
+    good: posts.filter(post => post.sentiment === 'good'),
+    motto: posts.filter(post => post.sentiment === 'motto'),
+  };
+  const summary = { good: '学園祭への協力に感謝が届いています。', motto: '周囲との連携への提案が届いています。', needs_review: false };
+  // 合算では2人が書いた語に見えるが、セクション別では各1人のため保留になる
+  assert.equal(reviewSummary(summary, { posts }), null);
+  assert.equal(reviewSummary(summary, { postsBySide }), 'unique_detail');
+
+  const report = await run({
+    repo: setup({ posts }),
+    summarize: async () => summary,
+    only: [TANAKA],
+    dryRun: false,
+    deliver: () => assert.fail('must not send'),
+  });
+  assert.equal(byId(report, TANAKA).status, 'held');
+  assert.equal(byId(report, TANAKA).reason, 'unique_detail');
+});
+
+test('#21 reviewSummary rejects null/undefined/non-string sides and non-boolean needs_review', async () => {
+  const posts = [1, 2, 3].map(n => p(n, 'good')).concat([4, 5, 6].map(n => p(n, 'motto')));
+  const invalidSummaries = [
+    { good: '周囲への気配りに感謝が届いています。', motto: null, needs_review: false },
+    { good: '周囲への気配りに感謝が届いています。', motto: undefined, needs_review: false },
+    { good: 123, motto: '提案が届いています。', needs_review: false },
+    { good: '周囲への気配りに感謝が届いています。', motto: '提案が届いています。' },
+    { good: '周囲への気配りに感謝が届いています。', motto: '提案が届いています。', needs_review: 'false' },
+    { good: '周囲への気配りに感謝が届いています。', motto: '提案が届いています。', needs_review: null },
+  ];
+  for (const invalid of invalidSummaries) {
+    assert.equal(reviewSummary(invalid, { posts }), 'summary_invalid');
+    const report = await run({
+      repo: setup({ posts }),
+      summarize: async () => invalid,
+      only: [TANAKA],
+      dryRun: false,
+      deliver: () => assert.fail('must not send'),
+    });
+    assert.equal(byId(report, TANAKA).status, 'held');
+    assert.equal(byId(report, TANAKA).reason, 'summary_invalid');
+  }
 });

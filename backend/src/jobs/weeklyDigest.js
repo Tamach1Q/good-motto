@@ -97,20 +97,24 @@ export function findUniqueDetail(summaryText, posts) {
  * 要約を検査し、送れない理由を返す（送ってよければ null）。
  * sides は生成対象のセクション。それ以外のセクションに文字があれば不正とみなす。
  */
-export function reviewSummary(summary, { posts, forbiddenNames = [], sides = SIDES }) {
-  if (!summary || typeof summary !== 'object') return 'summary_invalid';
+export function reviewSummary(summary, { posts = [], postsBySide, forbiddenNames = [], sides = SIDES }) {
+  if (!summary || typeof summary !== 'object' || typeof summary.needs_review !== 'boolean') return 'summary_invalid';
   for (const key of SIDES) {
-    if (summary[key] != null && typeof summary[key] !== 'string') return 'summary_invalid';
-    if ((summary[key] || '').length > MAX_SUMMARY_CHARS) return 'summary_too_long';
-    if (!sides.includes(key) && summary[key]?.trim()) return 'summary_invalid';
+    if (typeof summary[key] !== 'string') return 'summary_invalid';
+    if (summary[key].length > MAX_SUMMARY_CHARS) return 'summary_too_long';
+    if (!sides.includes(key) && summary[key].trim()) return 'summary_invalid';
   }
-  if (!sides.some(key => summary[key]?.trim())) return 'summary_empty';
-  const text = sides.map(key => summary[key] || '').join('\n');
-  const leak = findLeak(text, posts, forbiddenNames);
+  if (!sides.some(key => summary[key].trim())) return 'summary_empty';
+  const text = sides.map(key => summary[key]).join('\n');
+  const allPosts = postsBySide ? sides.flatMap(side => postsBySide[side] || []) : posts;
+  const leak = findLeak(text, allPosts, forbiddenNames);
   if (leak) return leak;
   if (HARSH_WORDS.test(text)) return 'unsafe_tone';
-  if (findUniqueDetail(text, posts)) return 'unique_detail';
-  if (summary.needs_review === true || SPECIFIC_DETAIL.test(text)) return 'needs_manual_review';
+  for (const side of sides) {
+    const targetPosts = postsBySide ? (postsBySide[side] || []) : posts;
+    if (findUniqueDetail(summary[side], targetPosts)) return 'unique_detail';
+  }
+  if (summary.needs_review || SPECIFIC_DETAIL.test(text)) return 'needs_manual_review';
   return null;
 }
 
@@ -154,7 +158,7 @@ async function releaseClaim(repo, personId, weekKey, reason, log) {
  * 暫定の防御であり、匿名性を保証するものではない。初期実験では送信前に人が内容を確認する。
  * @param {object} deps
  * @param {object} deps.repo       listPersonPosts / getRecipient / listDisplayNames / getDelivery / claimDelivery / finishDelivery
- * @param {Function} deps.summarize ({ good: string[], motto: string[] }) => Promise<{good, motto, needs_review?}>
+ * @param {Function} deps.summarize ({ good: string[], motto: string[] }) => Promise<{good: string, motto: string, needs_review: boolean}>
  *                                  しきい値に届かないセクションは空配列で渡す
  * @param {string} deps.allowedTeamId ALLOWED_SLACK_TEAM_ID。これと一致するワークスペースの人だけに送る
  * @param {Function} [deps.deliver] (slackUserId, payload) => Promise<{channel, ts}>（dryRun時は不要）
@@ -208,7 +212,7 @@ export async function runWeeklyDigest({
       record(personId, 'failed', { reason: 'summarize_failed' }); continue;
     }
     const forbidden = allNames.filter(name => name !== recipient.display_name);
-    const problem = reviewSummary(summary, { posts: sidePosts, forbiddenNames: forbidden, sides });
+    const problem = reviewSummary(summary, { postsBySide, forbiddenNames: forbidden, sides });
     if (problem) { record(personId, 'held', { reason: problem, ...detail }); continue; }
     const payload = digestPayload(Object.fromEntries(sides.map(side => [side, summary[side].trim()])), week);
 
