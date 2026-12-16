@@ -16,15 +16,29 @@
 //   GEMINI_API_KEY, GEMINI_MODEL  要約（必須）
 //   SLACK_BOT_TOKEN        Bot Token（live では必須。dry-run でも設定されていれば auth.test で疎通確認する）
 //   DIGEST_MODE            dry-run（既定）| live-test | live
-//   DIGEST_ONLY_PERSON_IDS live-test で送ってよい people.id（カンマ区切り）。明示同意したテスト受信者だけを書く
+//   DIGEST_ONLY_PERSON_IDS live-test で送ってよい people.id（1人だけ）。明示同意したテスト受信者だけを書く
+//   DIGEST_APPROVED_DIGEST live-test で送信する確認済み要約のJSON（プレビューから出力。本文を含むためGitに残さない）
 //   DIGEST_WEEK            対象週を明示する（'YYYY-MM-DD' の月曜日）。手動の検証・再実行のときだけ一時的に設定し、終わったら消す
 //
-// 誤設定（不明なモード・空や不正な許可リスト・不正な週）のときは、DB・Gemini・Slack に触れずに終了する。
-import { runWeeklyDigest, weekFromKey } from './weeklyDigest.js';
+// 誤設定（不明なモード・空や複数や不正な許可リスト・不正な週・未承認/改変要約）のときは、DB・Gemini・Slack に触れずに終了する。
+import { digestApprovalHash, runWeeklyDigest, targetWeek, weekFromKey } from './weeklyDigest.js';
 import { authTest, sendDm } from '../slack/client.js';
 
 const MODES = new Set(['dry-run', 'live-test', 'live']);
 const PERSON_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA256_HEX = /^[0-9a-f]{64}$/i;
+
+function parseApprovedDigest(raw) {
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const { person_id: personId, week, good, motto, sha256 } = parsed;
+  if (typeof personId !== 'string' || !PERSON_ID.test(personId)) return null;
+  if (typeof week !== 'string' || !weekFromKey(week)) return null;
+  if (typeof good !== 'string' || typeof motto !== 'string') return null;
+  if (typeof sha256 !== 'string' || !SHA256_HEX.test(sha256)) return null;
+  return { personId, weekKey: week, summary: { good, motto }, sha256: sha256.toLowerCase() };
+}
 
 /** 設定を検証し、足りなければ理由を返す（値そのものはログに出さない）。 */
 export function checkDigestConfig(env) {
@@ -33,16 +47,31 @@ export function checkDigestConfig(env) {
   if (!MODES.has(mode)) return { mode, error: 'invalid_digest_mode' };
   if (!env.DB) missing.push('DB');
   if (!env.ALLOWED_SLACK_TEAM_ID) missing.push('ALLOWED_SLACK_TEAM_ID');
-  if (!env.GEMINI_API_KEY) missing.push('GEMINI_API_KEY');
-  if (!env.GEMINI_MODEL) missing.push('GEMINI_MODEL');
+  if (mode !== 'live-test') {
+    if (!env.GEMINI_API_KEY) missing.push('GEMINI_API_KEY');
+    if (!env.GEMINI_MODEL) missing.push('GEMINI_MODEL');
+  }
   if (mode !== 'dry-run' && !env.SLACK_BOT_TOKEN) missing.push('SLACK_BOT_TOKEN');
   const only = (env.DIGEST_ONLY_PERSON_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
-  if (mode === 'live-test' && only.length === 0) missing.push('DIGEST_ONLY_PERSON_IDS');
+  if (mode === 'live-test') {
+    if (only.length === 0) missing.push('DIGEST_ONLY_PERSON_IDS');
+    if (!env.DIGEST_APPROVED_DIGEST) missing.push('DIGEST_APPROVED_DIGEST');
+  }
   if (missing.length) return { mode, error: 'missing_config', missing };
-  if (only.some(id => !PERSON_ID.test(id))) return { mode, error: 'invalid_digest_only_person_ids' };
+  if (only.some(id => !PERSON_ID.test(id)) || (mode === 'live-test' && only.length !== 1)) {
+    return { mode, error: 'invalid_digest_only_person_ids' };
+  }
   const weekKey = env.DIGEST_WEEK?.trim() || undefined;
   if (weekKey && !weekFromKey(weekKey)) return { mode, error: 'invalid_digest_week' };
-  return { mode, only: only.length ? only : undefined, ...(weekKey ? { weekKey } : {}) };
+  let approved;
+  if (mode === 'live-test') {
+    approved = parseApprovedDigest(env.DIGEST_APPROVED_DIGEST);
+    if (!approved) return { mode, error: 'invalid_digest_approved_digest' };
+    if (approved.personId !== only[0] || (weekKey && approved.weekKey !== weekKey)) {
+      return { mode, error: 'approved_digest_mismatch' };
+    }
+  }
+  return { mode, only: only.length ? only : undefined, ...(weekKey ? { weekKey } : {}), ...(approved ? { approved } : {}) };
 }
 
 /** ログ用に、本文や人物情報を含めず件数だけに集計する。 */
@@ -76,6 +105,18 @@ export function createScheduledWeeklyDigest({ createRepository, createGemini, fe
       // 消し忘れると毎週同じ週を処理し続ける（送信済みは二重送信しない）ため、毎回ログで知らせる
       log.info?.(`[weekly-digest] week override DIGEST_WEEK=${config.weekKey} (remove after manual run)`);
     }
+    if (config.approved) {
+      const effectiveWeekKey = config.weekKey || targetWeek(now).key;
+      const expectedHash = await digestApprovalHash({
+        personId: config.approved.personId,
+        weekKey: config.approved.weekKey,
+        summary: config.approved.summary,
+      });
+      if (config.approved.weekKey !== effectiveWeekKey || expectedHash !== config.approved.sha256) {
+        log.error('[weekly-digest] skipped: approved_digest_mismatch');
+        return { skipped: 'approved_digest_mismatch' };
+      }
+    }
 
     // Bot Token の疎通とワークスペース一致を確認する。live では不一致・失敗なら送信しない。
     if (env.SLACK_BOT_TOKEN) {
@@ -94,9 +135,11 @@ export function createScheduledWeeklyDigest({ createRepository, createGemini, fe
     }
 
     const repo = createRepository(env.DB);
-    const { summarize } = createGemini({ apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL, fetch: fetchImpl });
+    const summarize = config.approved
+      ? undefined
+      : createGemini({ apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL, fetch: fetchImpl }).summarize;
     const report = await runWeeklyDigest({
-      repo, summarize, dryRun, only: config.only, weekKey: config.weekKey,
+      repo, summarize, dryRun, only: config.only, weekKey: config.weekKey, approved: config.approved,
       allowedTeamId: env.ALLOWED_SLACK_TEAM_ID,
       now,
       deliver: (slackUserId, payload) => sendDm(slackUserId, payload, env.SLACK_BOT_TOKEN, fetchImpl),

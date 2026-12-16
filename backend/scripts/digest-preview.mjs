@@ -14,7 +14,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { runWeeklyDigest, targetWeek, weekFromKey } from '../src/jobs/weeklyDigest.js';
+import { digestApprovalHash, runWeeklyDigest, targetWeek, weekFromKey } from '../src/jobs/weeklyDigest.js';
 import { createMemoryRepo, mockSummarize } from '../src/jobs/mock.js';
 import { createGemini } from '../src/ai/gemini.mjs';
 
@@ -61,24 +61,60 @@ export async function previewDigest({ query, allowedTeamId, summarize, weekKey, 
     repo, summarize, allowedTeamId, dryRun: true, only, weekKey: week.key, now,
     log: { info() {}, error() {} },
   });
+  for (const r of report.results) {
+    if (r.status === 'dry_run' && r.summary) {
+      const good = r.summary.good || '';
+      const motto = r.summary.motto || '';
+      const sha256 = await digestApprovalHash({ personId: r.person_id, weekKey: report.week, summary: { good, motto } });
+      r.approval = { person_id: r.person_id, week: report.week, good, motto, sha256 };
+    }
+  }
   return { ...report, deliveries: deliveryRows };
 }
 
-function parseArgs(argv) {
-  return Object.fromEntries(argv.map(a => {
-    const [k, ...v] = a.replace(/^--/, '').split('=');
-    return [k, v.length ? v.join('=') : true];
-  }));
+const VALUE_FLAGS = new Set(['db', 'week', 'only']);
+const BOOL_FLAGS = new Set(['gemini', 'show']);
+
+/** CLI引数を fail-closed に検証する。未知の引数・値なし・不正値は例外にする。 */
+export function parsePreviewArgs(argv) {
+  const parsed = { gemini: false, show: false };
+  for (const arg of argv) {
+    if (!arg.startsWith('--') || arg === '--') throw new Error(`不正な引数です: ${arg}`);
+    const eq = arg.indexOf('=');
+    const key = eq === -1 ? arg.slice(2) : arg.slice(2, eq);
+    if (VALUE_FLAGS.has(key)) {
+      if (eq === -1) throw new Error(`--${key} には値が必要です（--${key}=...）`);
+      const value = arg.slice(eq + 1);
+      if (!value.trim()) throw new Error(`--${key} の値が空です`);
+      if (key === 'db') {
+        if (!['staging', 'local'].includes(value)) throw new Error('--db=staging か --db=local を指定してください');
+        parsed.db = value;
+      } else if (key === 'week') {
+        if (!weekFromKey(value)) throw new Error('--week は月曜日の YYYY-MM-DD で指定してください');
+        parsed.week = value;
+      } else if (key === 'only') {
+        const ids = value.split(',').map(s => s.trim());
+        if (ids.some(id => !id || !PERSON_ID.test(id))) {
+          throw new Error('--only は people.id（UUID）をカンマ区切りで指定してください');
+        }
+        parsed.only = ids;
+      }
+    } else if (BOOL_FLAGS.has(key)) {
+      if (eq !== -1) throw new Error(`--${key} に値は指定できません`);
+      parsed[key] = true;
+    } else {
+      throw new Error(`未知の引数です: --${key}`);
+    }
+  }
+  if (!parsed.db) throw new Error('--db=staging か --db=local を指定してください');
+  return parsed;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = parseArgs(process.argv.slice(2));
   const fail = message => { console.error(message); process.exit(1); };
-  if (!['staging', 'local'].includes(args.db)) fail('--db=staging か --db=local を指定してください');
+  let args;
+  try { args = parsePreviewArgs(process.argv.slice(2)); } catch (error) { fail(error.message); }
   if (!process.env.ALLOWED_SLACK_TEAM_ID) fail('ALLOWED_SLACK_TEAM_ID が .env にありません');
-  const only = typeof args.only === 'string' ? args.only.split(',').map(s => s.trim()).filter(Boolean) : undefined;
-  if (only && (only.length === 0 || only.some(id => !PERSON_ID.test(id)))) fail('--only は people.id（UUID）をカンマ区切りで指定してください');
-  if (args.week !== undefined && !weekFromKey(args.week)) fail('--week は月曜日の YYYY-MM-DD で指定してください');
   let summarize = mockSummarize;
   if (args.gemini) {
     if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_MODEL) fail('GEMINI_API_KEY / GEMINI_MODEL が .env にありません');
@@ -87,7 +123,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let report;
   try {
     report = await previewDigest({
-      query: wranglerRunner(args.db), allowedTeamId: process.env.ALLOWED_SLACK_TEAM_ID, summarize, weekKey: args.week, only,
+      query: wranglerRunner(args.db), allowedTeamId: process.env.ALLOWED_SLACK_TEAM_ID, summarize, weekKey: args.week, only: args.only,
     });
   } catch (error) { fail(error.message); }
   console.log(`DB: ${args.db} / 対象週: ${report.week} / 要約: ${args.gemini ? 'Gemini' : 'ダミー'} / 送信: しない（プレビュー）`);
@@ -95,7 +131,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   for (const r of report.results) {
     const authors = r.authors ? ` Good${r.authors.good}人/Motto${r.authors.motto}人` : '';
     console.log(`- ${r.person_id}: ${r.status}${r.reason ? `:${r.reason}` : ''}${authors}${r.omitted ? ` 非表示:${r.omitted.join(',')}` : ''}`);
-    if (args.show && r.preview) console.log(r.preview.replace(/^/gm, '    '));
+    if (args.show && r.preview) {
+      console.log(r.preview.replace(/^/gm, '    '));
+      if (r.approval) console.log(`    [DIGEST_APPROVED_DIGEST] ${JSON.stringify(r.approval)}`);
+    }
   }
   const pending = report.deliveries.filter(d => d.status !== 'sent');
   console.log(`送信記録（この週）: ${report.deliveries.length}件${pending.length ? ` / 要確認: ${pending.map(d => `${d.person_id}=${d.status}`).join(', ')}` : ''}`);

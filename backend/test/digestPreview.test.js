@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { previewDigest } from '../scripts/digest-preview.mjs';
+import { parsePreviewArgs, previewDigest } from '../scripts/digest-preview.mjs';
 import { mockPeople, mockPosts, mockSummarize, MOCK_TEAM_ID } from '../src/jobs/mock.js';
-import { weekFromKey } from '../src/jobs/weeklyDigest.js';
+import { digestApprovalHash, weekFromKey } from '../src/jobs/weeklyDigest.js';
 
 const week = weekFromKey('2026-10-26');
 const now = new Date('2026-12-09T00:00:00Z');
@@ -32,6 +32,12 @@ test('#20 preview reads the chosen week from D1 and never writes or sends', asyn
   const tanaka = report.results.find(r => r.person_id === TANAKA);
   assert.equal(tanaka.status, 'dry_run');
   assert.match(tanaka.preview, /Good: /);
+  assert.equal(tanaka.approval.person_id, TANAKA);
+  assert.equal(tanaka.approval.week, '2026-10-26');
+  assert.equal(
+    tanaka.approval.sha256,
+    await digestApprovalHash({ personId: TANAKA, weekKey: '2026-10-26', summary: tanaka.approval }),
+  );
 });
 
 test('#20 preview shows held reasons and existing delivery records (sent / unknown) without re-sending', async () => {
@@ -47,5 +53,32 @@ test('#20 preview refuses invalid or unfinished weeks before reading D1', async 
     const d1 = fakeD1();
     await assert.rejects(previewDigest({ query: d1.query, allowedTeamId: MOCK_TEAM_ID, summarize: mockSummarize, weekKey, now }));
     assert.equal(d1.sql.length, 0);
+  }
+});
+
+test('#20 parsePreviewArgs is fail-closed for missing values, invalid flags, and unknown args', () => {
+  assert.deepEqual(
+    parsePreviewArgs(['--db=staging', '--week=2026-10-26', `--only=${TANAKA}`, '--gemini', '--show']),
+    { db: 'staging', week: '2026-10-26', only: [TANAKA], gemini: true, show: true },
+  );
+  const badArgvs = [
+    [],
+    ['--db=prod'],
+    ['--db'],
+    ['--db='],
+    ['--db=local', '--only'],
+    ['--db=local', '--only='],
+    ['--db=local', '--only= , '],
+    ['--db=local', `--only=${TANAKA},`],
+    ['--db=local', '--only=U00000MOCK1'],
+    ['--db=local', '--week'],
+    ['--db=local', '--week=2026-10-27'],
+    ['--db=local', '--gemini=true'],
+    ['--db=local', '--show=1'],
+    ['--db=local', '--unknown'],
+    ['--db=local', 'positional'],
+  ];
+  for (const argv of badArgvs) {
+    assert.throws(() => parsePreviewArgs(argv), JSON.stringify(argv));
   }
 });

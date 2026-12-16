@@ -156,6 +156,18 @@ function recipientProblem(recipient, allowedTeamId) {
   return null;
 }
 
+/**
+ * 承認済みの要約（受信者・対象週・本文）を結び付ける SHA-256 ハッシュを返す。
+ * プレビューで確認した本文から1文字でも変わっていれば不一致になる。
+ */
+export async function digestApprovalHash({ personId, weekKey, summary }) {
+  const good = typeof summary?.good === 'string' ? summary.good : '';
+  const motto = typeof summary?.motto === 'string' ? summary.motto : '';
+  const data = new TextEncoder().encode(JSON.stringify([personId, weekKey, good, motto]));
+  const buf = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+}
+
 /** 送信しなかった claim を failed に戻す。戻せなくても sending のまま残るだけで、再送はされない。 */
 async function releaseClaim(repo, personId, weekKey, reason, log) {
   try { await repo.finishDelivery(personId, weekKey, { status: 'failed', error: reason }); } catch (error) {
@@ -176,9 +188,10 @@ async function releaseClaim(repo, personId, weekKey, reason, log) {
  * @param {boolean} [deps.dryRun=true] 送信も送信履歴の記録もしない
  * @param {string[]} [deps.only]   対象人物IDを限定（テスト送信用）
  * @param {string} [deps.weekKey]  対象週を明示する（'YYYY-MM-DD' の月曜日）。省略時は now の前週。終わっていない週は指定できない
+ * @param {object} [deps.approved] プレビューで確認・固定した要約 { personId, weekKey, summary: { good, motto }, sha256 }
  */
 export async function runWeeklyDigest({
-  repo, summarize, deliver, allowedTeamId, now = new Date(), dryRun = true, only, weekKey, minAuthors = MIN_DISTINCT_AUTHORS, log = console,
+  repo, summarize, deliver, allowedTeamId, now = new Date(), dryRun = true, only, weekKey, approved, minAuthors = MIN_DISTINCT_AUTHORS, log = console,
 }) {
   if (!allowedTeamId) throw new Error('allowedTeamId (ALLOWED_SLACK_TEAM_ID) is required');
   if (!dryRun && typeof deliver !== 'function') throw new Error('deliver is required when dryRun=false');
@@ -219,19 +232,33 @@ export async function runWeeklyDigest({
       continue;
     }
 
-    // AIへは対象セクションの本文だけを渡す（少数側の本文・投稿者ID・日時は渡さない）
-    const input = Object.fromEntries(SIDES.map(side => [side, sides.includes(side) ? postsBySide[side].map(p => p.text) : []]));
     let summary;
-    try { summary = await summarize(input); } catch (error) {
-      log.error?.(`[weekly-digest] summarize failed person=${personId}: ${error?.message}`);
-      record(personId, 'failed', { reason: 'summarize_failed' }); continue;
+    if (approved) {
+      const hash = await digestApprovalHash({ personId, weekKey: week.key, summary: approved.summary });
+      if (approved.personId !== personId || approved.weekKey !== week.key || hash !== approved.sha256) {
+        record(personId, 'held', { reason: 'approved_summary_mismatch', ...detail });
+        continue;
+      }
+      summary = {
+        good: approved.summary?.good,
+        motto: approved.summary?.motto,
+        needs_review: false,
+      };
+    } else {
+      // AIへは対象セクションの本文だけを渡す（少数側の本文・投稿者ID・日時は渡さない）
+      const input = Object.fromEntries(SIDES.map(side => [side, sides.includes(side) ? postsBySide[side].map(p => p.text) : []]));
+      try { summary = await summarize(input); } catch (error) {
+        log.error?.(`[weekly-digest] summarize failed person=${personId}: ${error?.message}`);
+        record(personId, 'failed', { reason: 'summarize_failed' }); continue;
+      }
     }
     const forbidden = allNames.filter(name => name !== recipient.display_name);
     const problem = reviewSummary(summary, { postsBySide, forbiddenNames: forbidden, sides });
     if (problem) { record(personId, 'held', { reason: problem, ...detail }); continue; }
-    const payload = digestPayload(Object.fromEntries(sides.map(side => [side, summary[side].trim()])), week);
+    const approvedSummary = Object.fromEntries(sides.map(side => [side, summary[side].trim()]));
+    const payload = digestPayload(approvedSummary, week);
 
-    if (dryRun) { record(personId, 'dry_run', { ...detail, preview: payload.text }); continue; }
+    if (dryRun) { record(personId, 'dry_run', { ...detail, preview: payload.text, summary: approvedSummary }); continue; }
 
     // 送信前に「送信中」を確保し、並行実行・再実行での二重送信を防ぐ。
     // allowedTeamId を渡すので、対応した repo は同意・チームを claim の DB 条件にも含められる。

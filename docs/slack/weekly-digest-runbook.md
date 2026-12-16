@@ -17,8 +17,10 @@ Cron 入口（`backend/src/jobs/scheduled.js`）は、次のときに DB・Gemin
 | 状況 | ログ（`[weekly-digest] skipped: …`） |
 |---|---|
 | `DIGEST_MODE` が `dry-run` / `live-test` / `live` 以外（大文字違いを含む） | `invalid_digest_mode` |
-| 必須設定がない、`live-test` で許可リストが空（`" , "` も空扱い）、live 系で Bot Token がない | `missing_config (…)` |
-| 許可リストに `people.id`（UUID）以外が入っている（Slack ID・`*` など） | `invalid_digest_only_person_ids` |
+| 必須設定がない、`live-test` で許可リストまたは承認済み要約が空、live 系で Bot Token がない | `missing_config (…)` |
+| 許可リストに `people.id`（UUID）以外が入っている、または `live-test` で複数人指定されている | `invalid_digest_only_person_ids` |
+| `live-test` の `DIGEST_APPROVED_DIGEST` の形式が不正 | `invalid_digest_approved_digest` |
+| `live-test` の承認済み要約が受信者・対象週と不一致、または承認後に本文が変わった | `approved_digest_mismatch` |
 | `DIGEST_WEEK` が月曜日の `YYYY-MM-DD` でない | `invalid_digest_week` |
 | `DIGEST_WEEK` がまだ終わっていない週 | `digest_week_not_finished` |
 | live 系で `auth.test` が失敗した | `slack_auth_failed` |
@@ -72,12 +74,12 @@ npx wrangler deploy --env staging
 
 1. **auth.test**：Bot Token を `npx wrangler secret put SLACK_BOT_TOKEN --env staging` で登録し、3. の dry-run を実行します。
    期待するログ: `slack auth.test ok is_bot=true team_match=true`
-2. **架空文の dry-run**：テスト受信者宛てに、架空の文章を Good・Motto とも別々の3人以上から投稿します。2. のプレビューで `dry_run` になること、本文に問題がないことを人が確認します。
-3. **1人だけに live-test**（1回だけ）：
+2. **架空文の dry-run**：テスト受信者宛てに、架空の文章を Good・Motto とも別々の3人以上から投稿します。2. のプレビュー（`--show`）で `dry_run` になること、本文に問題がないことを人が確認し、手元の端末に表示された `[DIGEST_APPROVED_DIGEST]` の JSON を控えます（Issue・PR・チャット・ログには貼らない）。
+3. **1人だけに live-test**（1回だけ、確認済みの要約を固定して送信）：
 
    ```sh
    npx wrangler deploy --env staging --var DIGEST_MODE:live-test --var DIGEST_ONLY_PERSON_IDS:<テスト受信者のpeople.id> \
-     --var DIGEST_WEEK:2026-11-30 --triggers "*/5 * * * *"
+     --var DIGEST_WEEK:2026-11-30 --var DIGEST_APPROVED_DIGEST:'<プレビューで控えたJSON>' --triggers "*/5 * * * *"
    npx wrangler tail --env staging      # 期待: mode=live-test {"counts":{"sent":1}}
    ```
 

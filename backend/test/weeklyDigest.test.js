@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runWeeklyDigest, targetWeek, weekFromKey, findLeak, findUniqueDetail, reviewSummary, eligibleSides, looksLikeInjection } from '../src/jobs/weeklyDigest.js';
+import { digestApprovalHash, runWeeklyDigest, targetWeek, weekFromKey, findLeak, findUniqueDetail, reviewSummary, eligibleSides, looksLikeInjection } from '../src/jobs/weeklyDigest.js';
 import { createMemoryRepo, mockPosts, mockSummarize, mockPeople, MOCK_TEAM_ID } from '../src/jobs/mock.js';
 import { DeliveryError } from '../src/slack/client.js';
 import { evaluateSafetyCases } from '../scripts/eval-summary-safety.mjs';
@@ -401,4 +401,32 @@ test('#20 runWeeklyDigest with weekKey processes that week; unfinished or invali
   await assert.rejects(run({ repo: setup(), weekKey: '2026-11-02' }), /finished week/);
   await assert.rejects(run({ repo: setup(), weekKey: '2026-10-27' }), /Monday/);
   await assert.rejects(run({ repo: setup(), only: [] }), /non-empty/);
+});
+
+test('#20 approved summary sends exact text without calling summarize, and holds if tampered', async () => {
+  const summary = { good: '確認済みの良い点です。', motto: '' };
+  const sha256 = await digestApprovalHash({ personId: TANAKA, weekKey: '2026-10-26', summary });
+  const sent = [];
+  const ok = await run({
+    repo: setup(),
+    summarize: () => assert.fail('must not call summarize when approved is provided'),
+    approved: { personId: TANAKA, weekKey: '2026-10-26', summary, sha256 },
+    only: [TANAKA],
+    dryRun: false,
+    deliver: async (_id, payload) => { sent.push(payload); return okDeliver(); },
+  });
+  assert.equal(byId(ok, TANAKA).status, 'sent');
+  assert.match(sent[0].text, /確認済みの良い点です。/);
+
+  // 承認後に本文が1文字でも変わったら送信しない
+  const tampered = await run({
+    repo: setup(),
+    summarize: () => assert.fail('must not call summarize'),
+    approved: { personId: TANAKA, weekKey: '2026-10-26', summary: { ...summary, good: '改変された本文です。' }, sha256 },
+    only: [TANAKA],
+    dryRun: false,
+    deliver: () => assert.fail('must not send tampered summary'),
+  });
+  assert.equal(byId(tampered, TANAKA).status, 'held');
+  assert.equal(byId(tampered, TANAKA).reason, 'approved_summary_mismatch');
 });
