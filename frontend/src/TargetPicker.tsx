@@ -107,7 +107,15 @@ export default function TargetPicker({ api, initialType, onSelect, onCancel, onA
     </> : <p className="field-label">場所を選ぶ</p>}
     <div className="search-status" role="status" aria-live="polite">
       {status === 'loading' && <><span className="spinner small" /> 候補を検索しています</>}
-      {status === 'ready' && count === 0 && <div className="empty-state"><strong>該当する{type === 'person' ? 'メンバー' : '場所'}がいません</strong><p>{type === 'person' ? '別の漢字やSlackの表示名で検索してください。' : '場所の登録状況を担当者に確認してください。'}</p></div>}
+      {status === 'ready' && count === 0 && <div className="empty-state">
+        <strong>該当する{type === 'person' ? 'メンバー' : '場所'}がいません</strong>
+        <p>{type === 'person' ? '別の漢字やSlackの表示名で検索してください。' : '場所の登録状況を担当者に確認してください。'}</p>
+        {type === 'person' && <details className="search-help">
+          <summary>検索できる人について</summary>
+          <p>同じ学校のSlackで利用登録を済ませ、フィードバック受信に同意した人が検索対象です。</p>
+          <p>登録・設定については、サービスの運営担当者に確認してください。</p>
+        </details>}
+      </div>}
     </div>
     {status === 'error' && <div className="error-panel" role="alert"><strong>候補を取得できませんでした</strong><p>{error}</p><p>入力したメモは残っています。</p><button className="secondary" onClick={() => setRetry(n => n + 1)}>再試行</button></div>}
     {blocked.some(Boolean) && <p className="hint" id="identity-hint">同姓同名で区別できない候補は選択できません。識別情報を担当者に確認してください。</p>}
