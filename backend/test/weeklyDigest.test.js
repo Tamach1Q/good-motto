@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runWeeklyDigest, targetWeek, findLeak, findUniqueDetail, reviewSummary, eligibleSides, looksLikeInjection } from '../src/jobs/weeklyDigest.js';
+import { digestApprovalHash, digestSourceFingerprint, runWeeklyDigest, targetWeek, weekFromKey, findLeak, findUniqueDetail, reviewSummary, eligibleSides, looksLikeInjection } from '../src/jobs/weeklyDigest.js';
 import { createMemoryRepo, mockPosts, mockSummarize, mockPeople, MOCK_TEAM_ID } from '../src/jobs/mock.js';
 import { DeliveryError } from '../src/slack/client.js';
 import { evaluateSafetyCases } from '../scripts/eval-summary-safety.mjs';
@@ -385,4 +385,84 @@ test('#21 reviewSummary rejects null/undefined/non-string sides and non-boolean 
     assert.equal(byId(report, TANAKA).status, 'held');
     assert.equal(byId(report, TANAKA).reason, 'summary_invalid');
   }
+});
+
+// ---- Issue #20: 対象週の明示 ----
+
+test('#20 weekFromKey accepts only real Mondays and matches targetWeek', () => {
+  assert.deepEqual(weekFromKey('2026-10-26'), week);
+  for (const bad of ['2026-10-27', '2026-02-30', '2026-1-05', '', undefined, '2026-10-26T00:00']) assert.equal(weekFromKey(bad), null, String(bad));
+});
+
+test('#20 runWeeklyDigest with weekKey processes that week; unfinished or invalid weeks and empty only throw', async () => {
+  const report = await run({ repo: setup(), weekKey: '2026-10-26', now: new Date('2026-12-01T00:00:00Z') });
+  assert.equal(report.week, '2026-10-26');
+  assert.equal(byId(report, TANAKA).status, 'dry_run');
+  await assert.rejects(run({ repo: setup(), weekKey: '2026-11-02' }), /finished week/);
+  await assert.rejects(run({ repo: setup(), weekKey: '2026-10-27' }), /Monday/);
+  await assert.rejects(run({ repo: setup(), only: [] }), /non-empty/);
+});
+
+test('#20 approved summary sends exact text without calling summarize, and holds if tampered or source posts changed', async () => {
+  const initialPosts = [1, 2, 3, 4].map(n => p(n, 'good'));
+  const preview = await run({ repo: setup({ posts: initialPosts }), only: [TANAKA] });
+  const sourceSha256 = byId(preview, TANAKA).source_sha256;
+  const summary = { good: '確認済みの良い点です。', motto: '' };
+  const sha256 = await digestApprovalHash({ personId: TANAKA, weekKey: '2026-10-26', summary, sourceSha256 });
+  const sent = [];
+  const ok = await run({
+    repo: setup({ posts: initialPosts }),
+    summarize: () => assert.fail('must not call summarize when approved is provided'),
+    approved: { personId: TANAKA, weekKey: '2026-10-26', summary, sourceSha256, sha256 },
+    only: [TANAKA],
+    dryRun: false,
+    deliver: async (_id, payload) => { sent.push(payload); return okDeliver(); },
+  });
+  assert.equal(byId(ok, TANAKA).status, 'sent');
+  assert.match(sent[0].text, /確認済みの良い点です。/);
+
+  // 承認後に本文が1文字でも変わったら送信しない
+  const tampered = await run({
+    repo: setup({ posts: initialPosts }),
+    summarize: () => assert.fail('must not call summarize'),
+    approved: { personId: TANAKA, weekKey: '2026-10-26', summary: { ...summary, good: '改変された本文です。' }, sourceSha256, sha256 },
+    only: [TANAKA],
+    dryRun: false,
+    deliver: () => assert.fail('must not send tampered summary'),
+  });
+  assert.equal(byId(tampered, TANAKA).status, 'held');
+  assert.equal(byId(tampered, TANAKA).reason, 'approved_summary_mismatch');
+
+  // 承認後に元投稿が削除され、なお3人以上残っていても古い要約は送信しない
+  const afterDelete = initialPosts.slice(0, 3);
+  const deletedReport = await run({
+    repo: setup({ posts: afterDelete }),
+    summarize: () => assert.fail('must not call summarize'),
+    approved: { personId: TANAKA, weekKey: '2026-10-26', summary, sourceSha256, sha256 },
+    only: [TANAKA],
+    dryRun: false,
+    deliver: () => assert.fail('must not send stale summary after post deletion'),
+  });
+  assert.equal(byId(deletedReport, TANAKA).status, 'held');
+  assert.equal(byId(deletedReport, TANAKA).reason, 'approved_source_changed');
+
+  // 承認後に元投稿の内容が変更された場合も送信しない
+  const editedPosts = initialPosts.map((post, idx) => idx === 0 ? { ...post, text: '変更後の架空投稿です' } : post);
+  const editedReport = await run({
+    repo: setup({ posts: editedPosts }),
+    summarize: () => assert.fail('must not call summarize'),
+    approved: { personId: TANAKA, weekKey: '2026-10-26', summary, sourceSha256, sha256 },
+    only: [TANAKA],
+    dryRun: false,
+    deliver: () => assert.fail('must not send stale summary after post edit'),
+  });
+  assert.equal(byId(editedReport, TANAKA).status, 'held');
+  assert.equal(byId(editedReport, TANAKA).reason, 'approved_source_changed');
+});
+
+test('#20 digestSourceFingerprint is deterministic regardless of post order', async () => {
+  const posts = [1, 2, 3].map(n => ({ ...p(n, 'good'), id: `post-${n}`, created_at: '2026-10-27T00:00:00Z' }));
+  const fp1 = await digestSourceFingerprint({ personId: TANAKA, weekKey: '2026-10-26', sides: ['good'], postsBySide: { good: posts }, recipient: mockPeople[0] });
+  const fp2 = await digestSourceFingerprint({ personId: TANAKA, weekKey: '2026-10-26', sides: ['good'], postsBySide: { good: [...posts].reverse() }, recipient: mockPeople[0] });
+  assert.equal(fp1, fp2);
 });

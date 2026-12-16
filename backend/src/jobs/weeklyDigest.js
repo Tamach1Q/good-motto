@@ -11,6 +11,12 @@ export const MIN_DISTINCT_AUTHORS = 3;
 const MAX_SUMMARY_CHARS = 400;
 const SIDES = ['good', 'motto'];
 
+const weekLabel = d => new Date(d.getTime() + JST_OFFSET_MS).toISOString().slice(0, 10);
+function weekStartingAt(from) {
+  const to = new Date(from.getTime() + 7 * DAY_MS);
+  return { key: weekLabel(from), from, to, startLabel: weekLabel(from), endLabel: weekLabel(new Date(to.getTime() - DAY_MS)) };
+}
+
 /**
  * 実行時刻 now の直前の「月曜0時(JST)〜翌月曜0時(JST)」を対象週とする。
  * 月曜09:00 JST に実行すると、前週の月〜日が対象になる。
@@ -19,10 +25,15 @@ export function targetWeek(now = new Date()) {
   const jst = new Date(now.getTime() + JST_OFFSET_MS);
   const sinceMonday = (jst.getUTCDay() + 6) % 7;
   const thisMondayJst = Date.UTC(jst.getUTCFullYear(), jst.getUTCMonth(), jst.getUTCDate() - sinceMonday);
-  const to = new Date(thisMondayJst - JST_OFFSET_MS);
-  const from = new Date(to.getTime() - 7 * DAY_MS);
-  const label = d => new Date(d.getTime() + JST_OFFSET_MS).toISOString().slice(0, 10);
-  return { key: label(from), from, to, startLabel: label(from), endLabel: label(new Date(to.getTime() - DAY_MS)) };
+  return weekStartingAt(new Date(thisMondayJst - JST_OFFSET_MS - 7 * DAY_MS));
+}
+
+/** 週キー 'YYYY-MM-DD'（JSTの月曜日）から対象週を作る。実在しない日付・月曜以外は null。 */
+export function weekFromKey(key) {
+  if (typeof key !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(key)) return null;
+  const date = new Date(`${key}T00:00:00Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== key || date.getUTCDay() !== 1) return null;
+  return weekStartingAt(new Date(date.getTime() - JST_OFFSET_MS));
 }
 
 /** Slack に出す本文。plain_text のみでメンション・リンク展開をさせない。 */
@@ -145,6 +156,40 @@ function recipientProblem(recipient, allowedTeamId) {
   return null;
 }
 
+/**
+ * 承認時の対象投稿集合・受信者状態の決定的な SHA-256 fingerprint を返す。
+ * 承認後に元投稿の削除・変更・追加や受信者状態の変化があれば値が変わり、古い要約の送信を防げる。
+ * （取り違え・変更検知であり、運営担当者の認証を代替するものではない）
+ */
+export async function digestSourceFingerprint({ personId, weekKey, sides, postsBySide, recipient }) {
+  const canonicalPosts = sides.map(side => [
+    side,
+    [...(postsBySide[side] || [])]
+      .map(p => [p.id ?? '', p.sentiment ?? '', p.author_person_id ?? '', p.text ?? '', p.created_at ?? ''])
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[3] < b[3] ? -1 : a[3] > b[3] ? 1 : 0)),
+  ]);
+  const recipientState = recipient ? {
+    team: recipient.slack_team_id ?? '',
+    user: recipient.slack_user_id ?? '',
+    opt_in: optedIn(recipient),
+  } : null;
+  const data = new TextEncoder().encode(JSON.stringify({ personId, weekKey, sides, posts: canonicalPosts, recipient: recipientState }));
+  const buf = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * 承認済みの要約（受信者・対象週・本文・元投稿集合fingerprint）を結び付ける SHA-256 ハッシュを返す。
+ * プレビューで確認した本文や元投稿から変わっていれば不一致になる。
+ */
+export async function digestApprovalHash({ personId, weekKey, summary, sourceSha256 }) {
+  const good = typeof summary?.good === 'string' ? summary.good : '';
+  const motto = typeof summary?.motto === 'string' ? summary.motto : '';
+  const data = new TextEncoder().encode(JSON.stringify([personId, weekKey, good, motto, sourceSha256 ?? '']));
+  const buf = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+}
+
 /** 送信しなかった claim を failed に戻す。戻せなくても sending のまま残るだけで、再送はされない。 */
 async function releaseClaim(repo, personId, weekKey, reason, log) {
   try { await repo.finishDelivery(personId, weekKey, { status: 'failed', error: reason }); } catch (error) {
@@ -164,13 +209,18 @@ async function releaseClaim(repo, personId, weekKey, reason, log) {
  * @param {Function} [deps.deliver] (slackUserId, payload) => Promise<{channel, ts}>（dryRun時は不要）
  * @param {boolean} [deps.dryRun=true] 送信も送信履歴の記録もしない
  * @param {string[]} [deps.only]   対象人物IDを限定（テスト送信用）
+ * @param {string} [deps.weekKey]  対象週を明示する（'YYYY-MM-DD' の月曜日）。省略時は now の前週。終わっていない週は指定できない
+ * @param {object} [deps.approved] プレビューで確認・固定した要約 { personId, weekKey, summary: { good, motto }, sourceSha256, sha256 }
  */
 export async function runWeeklyDigest({
-  repo, summarize, deliver, allowedTeamId, now = new Date(), dryRun = true, only, minAuthors = MIN_DISTINCT_AUTHORS, log = console,
+  repo, summarize, deliver, allowedTeamId, now = new Date(), dryRun = true, only, weekKey, approved, minAuthors = MIN_DISTINCT_AUTHORS, log = console,
 }) {
   if (!allowedTeamId) throw new Error('allowedTeamId (ALLOWED_SLACK_TEAM_ID) is required');
   if (!dryRun && typeof deliver !== 'function') throw new Error('deliver is required when dryRun=false');
-  const week = targetWeek(now);
+  if (only !== undefined && (!Array.isArray(only) || only.length === 0)) throw new Error('only must be a non-empty array when given');
+  const week = weekKey === undefined ? targetWeek(now) : weekFromKey(weekKey);
+  if (!week) throw new Error('weekKey must be a Monday in YYYY-MM-DD');
+  if (week.to.getTime() > now.getTime()) throw new Error('weekKey must be a finished week');
   const posts = (await repo.listPersonPosts({ from: week.from, to: week.to })).filter(p => p.target_type === 'person');
   const byPerson = new Map();
   for (const post of posts) {
@@ -204,19 +254,42 @@ export async function runWeeklyDigest({
       continue;
     }
 
-    // AIへは対象セクションの本文だけを渡す（少数側の本文・投稿者ID・日時は渡さない）
-    const input = Object.fromEntries(SIDES.map(side => [side, sides.includes(side) ? postsBySide[side].map(p => p.text) : []]));
+    const sourceSha256 = await digestSourceFingerprint({ personId, weekKey: week.key, sides, postsBySide, recipient });
     let summary;
-    try { summary = await summarize(input); } catch (error) {
-      log.error?.(`[weekly-digest] summarize failed person=${personId}: ${error?.message}`);
-      record(personId, 'failed', { reason: 'summarize_failed' }); continue;
+    if (approved) {
+      if (approved.personId !== personId || approved.weekKey !== week.key) {
+        record(personId, 'held', { reason: 'approved_summary_mismatch', ...detail });
+        continue;
+      }
+      if (approved.sourceSha256 !== sourceSha256) {
+        record(personId, 'held', { reason: 'approved_source_changed', ...detail });
+        continue;
+      }
+      const hash = await digestApprovalHash({ personId, weekKey: week.key, summary: approved.summary, sourceSha256 });
+      if (hash !== approved.sha256) {
+        record(personId, 'held', { reason: 'approved_summary_mismatch', ...detail });
+        continue;
+      }
+      summary = {
+        good: approved.summary?.good,
+        motto: approved.summary?.motto,
+        needs_review: false,
+      };
+    } else {
+      // AIへは対象セクションの本文だけを渡す（少数側の本文・投稿者ID・日時は渡さない）
+      const input = Object.fromEntries(SIDES.map(side => [side, sides.includes(side) ? postsBySide[side].map(p => p.text) : []]));
+      try { summary = await summarize(input); } catch (error) {
+        log.error?.(`[weekly-digest] summarize failed person=${personId}: ${error?.message}`);
+        record(personId, 'failed', { reason: 'summarize_failed' }); continue;
+      }
     }
     const forbidden = allNames.filter(name => name !== recipient.display_name);
     const problem = reviewSummary(summary, { postsBySide, forbiddenNames: forbidden, sides });
     if (problem) { record(personId, 'held', { reason: problem, ...detail }); continue; }
-    const payload = digestPayload(Object.fromEntries(sides.map(side => [side, summary[side].trim()])), week);
+    const approvedSummary = Object.fromEntries(sides.map(side => [side, summary[side].trim()]));
+    const payload = digestPayload(approvedSummary, week);
 
-    if (dryRun) { record(personId, 'dry_run', { ...detail, preview: payload.text }); continue; }
+    if (dryRun) { record(personId, 'dry_run', { ...detail, preview: payload.text, summary: approvedSummary, source_sha256: sourceSha256 }); continue; }
 
     // 送信前に「送信中」を確保し、並行実行・再実行での二重送信を防ぐ。
     // allowedTeamId を渡すので、対応した repo は同意・チームを claim の DB 条件にも含められる。

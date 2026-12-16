@@ -72,11 +72,14 @@ export default {
 | `GEMINI_MODEL` | var | 必須 |
 | `SLACK_BOT_TOKEN` | Secret | `live-test` / `live` では必須。`dry-run` でも設定されていれば `auth.test` で疎通確認する |
 | `DIGEST_MODE` | var | `dry-run`（既定）／`live-test`／`live` |
-| `DIGEST_ONLY_PERSON_IDS` | var | `live-test` で送ってよい `people.id`（カンマ区切り）。明示同意したテスト受信者だけを書く |
+| `DIGEST_ONLY_PERSON_IDS` | var | `live-test` で送ってよい `people.id`（UUID、カンマ区切り）。明示同意したテスト受信者だけを書く。UUID以外が入っていたら何もしない |
+| `DIGEST_WEEK` | var | 対象週を明示する（月曜日の `YYYY-MM-DD`）。手動の検証・再実行のときだけ一時的に設定する |
 
 設定が足りない場合は、DB・Gemini・Slack のどれにも触れずに `skipped: missing_config (…)` をログに出して終了します。ログに出すのは件数の集計（`{"counts":{"sent":1,…}}`）と `auth.test` の結果（`is_bot` / `team_match`）だけです。本文・氏名・トークンは出しません。
 
 ## 段階的に有効化する手順（Staging）
+
+詳しい手順（送信前プレビュー、対象週を明示した実行、live-test、`unknown` の照合、停止、受入記録）は [運用手順](weekly-digest-runbook.md) にまとめています（#20）。
 
 1. **Bot Token の登録**：担当者が `wrangler secret put SLACK_BOT_TOKEN --env staging` で直接入力します。Issue・PR・チャット・ログには書きません。
 2. **dry-run で疎通確認**：`DIGEST_MODE` は未設定（＝dry-run）のままにします。Cron を待たずに確認したい場合は、staging の `crons` を一時的に `*/5 * * * *` などにして `wrangler tail --env staging` でログを見ます。確認できたら `0 0 * * 1` に戻します。
@@ -136,7 +139,9 @@ Worker を使わずに手元から1通だけ試す方法です（架空データ
 - `backend/src/jobs/scheduled.js` — Cron 入口。設定の検証、`auth.test`、実行モード、件数だけのログを担当します。
 - `backend/src/jobs/mock.js` — 架空の人物・投稿・repo・ダミー要約（CLI とテスト用）
 - `backend/src/slack/client.js` — Slack Web API（`auth.test` / `conversations.open` / `chat.postMessage`）
-- `backend/scripts/weekly-digest.mjs` — 手動実行CLI
+- `backend/scripts/weekly-digest.mjs` — 手動実行CLI（架空データ、`--week` で対象週を指定）
+- `backend/scripts/digest-preview.mjs` — 送信前プレビュー（D1を読み取り専用で読み、担当者の端末にだけ表示）
+- `backend/scripts/eval-summary-safety.mjs` — 架空の敵対データでの要約安全性評価
 - `backend/test/` — 単体テスト（`*.test.js`）と #4 との結合テスト（`weeklyScheduled.integration.test.mjs`）
 
 ## #4 との契約（実装済み）

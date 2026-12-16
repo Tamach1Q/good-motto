@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createRepository } from '../src/data/repository.mjs';
 import { createGemini } from '../src/ai/gemini.mjs';
 import { createScheduledWeeklyDigest } from '../src/jobs/scheduled.js';
-import { targetWeek } from '../src/jobs/weeklyDigest.js';
+import { digestApprovalHash, digestSourceFingerprint, targetWeek } from '../src/jobs/weeklyDigest.js';
 import { createD1, addPost, AO, MIDORI, SORA } from './helpers/d1.mjs';
 import { NOW, SAFE_SUMMARY, geminiResponse } from './helpers/integration.mjs';
 
@@ -51,10 +51,22 @@ test('scheduled() wired to real D1 repo and Gemini module: dry-run, live-test on
   assert.ok(!calls.includes('chat.postMessage'));
   assert.equal(await repo.getDelivery(SORA, dry.week), null);
 
-  const live = await run({ DIGEST_MODE: 'live-test', DIGEST_ONLY_PERSON_IDS: SORA });
+  const weekKey = dry.week;
+  const personPosts = await repo.listPersonPosts({ from: targetWeek(NOW).from, to: targetWeek(NOW).to });
+  const recipient = await repo.getRecipient(SORA);
+  const sourceSha256 = await digestSourceFingerprint({
+    personId: SORA,
+    weekKey,
+    sides: ['good'],
+    postsBySide: { good: personPosts.filter(p => p.target_id === SORA && p.sentiment === 'good') },
+    recipient,
+  });
+  const sha256 = await digestApprovalHash({ personId: SORA, weekKey, summary: { good: SAFE_SUMMARY.good, motto: '' }, sourceSha256 });
+  const approvedDigest = JSON.stringify({ person_id: SORA, week: weekKey, good: SAFE_SUMMARY.good, motto: '', source_sha256: sourceSha256, sha256 });
+  const live = await run({ DIGEST_MODE: 'live-test', DIGEST_ONLY_PERSON_IDS: SORA, DIGEST_APPROVED_DIGEST: approvedDigest });
   assert.deepEqual(live.counts, { sent: 1 });
   assert.equal((await repo.getDelivery(SORA, live.week)).status, 'sent');
-  const again = await run({ DIGEST_MODE: 'live-test', DIGEST_ONLY_PERSON_IDS: SORA });
+  const again = await run({ DIGEST_MODE: 'live-test', DIGEST_ONLY_PERSON_IDS: SORA, DIGEST_APPROVED_DIGEST: approvedDigest });
   assert.deepEqual(again.counts, { 'skipped:already_sent': 1 });
   assert.equal(calls.filter(c => c === 'chat.postMessage').length, 1);
 
@@ -90,7 +102,7 @@ test('real D1: consent revoked during Gemini summarize, and two concurrent cron 
     createRepository: d => createRepository(d, { now: () => NOW }), createGemini, fetch, log: { info() {}, error() {} },
   });
   const env = { DB: db, ALLOWED_SLACK_TEAM_ID: 'FAKE_TEAM_LOCAL', GEMINI_API_KEY: 'fake-key', GEMINI_MODEL: 'fake-model',
-    SLACK_BOT_TOKEN: 'xoxb-fake', DIGEST_MODE: 'live-test', DIGEST_ONLY_PERSON_IDS: SORA };
+    SLACK_BOT_TOKEN: 'xoxb-fake', DIGEST_MODE: 'live' };
   const run = () => scheduled({ scheduledTime: NOW.getTime() }, env, { waitUntil() {} });
 
   // 要約中に本人が受信を撤回 → 送らない
