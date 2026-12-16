@@ -4,13 +4,14 @@ import { generateKeyPair, exportJWK, SignJWT, UnsecuredJWT } from 'jose';
 import { createApp } from '../src/index.mjs';
 import { hashToken, randomToken } from '../src/auth/tokens.mjs';
 import { createD1, resetD1 } from './helpers/d1.mjs';
+import { allowRateLimits } from './helpers/rate-limit.mjs';
 
 // 架空のSlack、人物、投稿だけを使用。鍵は毎回実行時に生成する。
 const TEAM = 'https://slack.com/team_id';
 const USER = 'https://slack.com/user_id';
 const AT = new Date('2026-11-04T04:00:00Z');
 const POST = { text: '架空の共有スペースが使いやすかった', sentiment: 'good', target_type: 'place', target_id: 'kitchen' };
-const BASE = { ENV: 'production', SLACK_CLIENT_ID: 'fake-client', SLACK_CLIENT_SECRET: 'fake-client-secret',
+const BASE = { ...allowRateLimits(), ENV: 'production', SLACK_CLIENT_ID: 'fake-client', SLACK_CLIENT_SECRET: 'fake-client-secret',
   SLACK_REDIRECT_URI: 'https://gm.example/api/v1/auth/slack/callback', ALLOWED_SLACK_TEAM_ID: 'FAKE_TEAM',
   ALLOWED_ORIGIN: 'https://gm.example', M5_DEVICE_KEY: 'fake-device-key' };
 const COOKIE_APIS = [['GET', '/me'], ['PATCH', '/me/preferences'], ['POST', '/auth/logout'],
@@ -32,7 +33,7 @@ beforeEach(async () => {
 
 function request(app, env, path, { method = 'GET', cookie, body, origin = env.ALLOWED_ORIGIN, headers = {}, host = 'https://gm.example' } = {}) {
   return app.request(`${host}/api/v1${path}`, { method,
-    headers: { ...(cookie ? { Cookie: cookie } : {}), Origin: origin, 'Content-Type': 'application/json', ...headers },
+    headers: { ...(cookie ? { Cookie: cookie } : {}), Origin: origin, 'Content-Type': 'application/json', 'CF-Connecting-IP': '192.0.2.1', ...headers },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }, env);
 }

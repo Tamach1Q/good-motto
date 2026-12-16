@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPair, exportJWK, SignJWT } from 'jose';
 import { createApp } from '../../src/index.mjs';
+import { allowRateLimits } from './rate-limit.mjs';
 
 export const NOW = new Date('2026-11-04T04:00:00Z');
 export const SAFE_SUMMARY = { good: '穏やかな協力の姿勢が周囲の安心につながっています。', motto: '', needs_review: false };
@@ -12,7 +13,7 @@ export function geminiResponse(value) {
 export async function productionApp(db) {
   const key = await generateKeyPair('RS256');
   const jwk = { ...await exportJWK(key.publicKey), kid: 'integration', alg: 'RS256', use: 'sig' };
-  const env = { DB: db, ENV: 'production', ALLOWED_ORIGIN: 'https://integration.example',
+  const env = { ...allowRateLimits(), DB: db, ENV: 'production', ALLOWED_ORIGIN: 'https://integration.example',
     SLACK_REDIRECT_URI: 'https://integration.example/api/v1/auth/slack/callback',
     SLACK_CLIENT_ID: 'fake-client', SLACK_CLIENT_SECRET: 'fake-secret', ALLOWED_SLACK_TEAM_ID: 'FAKE_TEAM_LOCAL',
     GEMINI_API_KEY: 'fake-key', GEMINI_MODEL: 'fake-model', M5_DEVICE_KEY: 'fake-device-key' };
@@ -28,7 +29,7 @@ export async function productionApp(db) {
     return geminiResponse({ sentiment: 'good', target_type: 'person', target_id: 'AI-GUESSED-ID', target_label: '架空の候補' });
   } });
   const request = (path, { method = 'GET', cookie, body } = {}) => app.request(`${env.ALLOWED_ORIGIN}/api/v1${path}`, {
-    method, headers: { Origin: env.ALLOWED_ORIGIN, 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
+    method, headers: { Origin: env.ALLOWED_ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '192.0.2.1', ...(cookie ? { Cookie: cookie } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }, env);
   const login = async () => {

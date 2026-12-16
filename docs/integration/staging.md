@@ -67,6 +67,10 @@ npx wrangler deploy --env staging
 
 `workers_dev` を有効化したStaging環境だけに公開する。デフォルト環境へのdeployは行わない。
 
+## APIレート制限
+
+公開前に [レート制限設定・検証](rate-limits.md) を確認し、Cloudflareアカウント内のnamespace IDの衝突がないことと、429・通常操作の挙動を確認する。
+
 ## 起動後の確認（秘密情報を表示しない）
 
 1. `/` でReact UIが配信される。
